@@ -31,6 +31,7 @@ TIMEOUT = 20
 ARXIV_DOI = re.compile(r"^10\.48550/arxiv\.(.+)$", re.I)
 ARXIV_PATH = re.compile(r"/(?:abs|pdf|html)/([A-Za-z\-.]+/\d{7}|\d{4}\.\d{4,5})(?:v\d+)?", re.I)
 HANDLE_PATH = re.compile(r"/handle/(\d+(?:\.\d+)*)/([^/?#]+)")
+ITEMS_PATH = re.compile(r"/items/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})/?(?:full/?)?$", re.I)
 PMC_HOSTS = {"pmc.ncbi.nlm.nih.gov", "www.ncbi.nlm.nih.gov", "ncbi.nlm.nih.gov", "europepmc.org"}
 POLICY_BLOCKED = "open copy only (publisher AI-use limits)"
 BOT_CHECK = "bot check seen 2026-11; prefer a published open copy"
@@ -146,14 +147,25 @@ def parse_unpaywall(data: dict) -> dict[str, Any]:
     return {"is_oa": data.get("is_oa"), "oa_status": data.get("oa_status"), "locations": locations}
 
 
-def dspace_bitstream(handle_url: str, fetch: FetchJson) -> str | None:
-    """Handle page -> item -> ORIGINAL bundle -> first (PDF) bitstream content link (DSpace 7 REST)."""
-    parsed = urlparse(handle_url)
-    match = HANDLE_PATH.search(parsed.path)
-    if not match:
-        return None
+def dspace_item_api(page_url: str) -> str | None:
+    """REST address of the item behind a DSpace 7 page: /handle/<prefix>/<n> or /items/<uuid>."""
+    parsed = urlparse(page_url)
     base = f"{parsed.scheme}://{parsed.netloc}"
-    item = fetch(f"{base}/server/api/pid/find?id={match.group(1)}/{match.group(2)}")
+    match = HANDLE_PATH.search(parsed.path)
+    if match:
+        return f"{base}/server/api/pid/find?id={match.group(1)}/{match.group(2)}"
+    match = ITEMS_PATH.search(parsed.path)
+    if match:
+        return f"{base}/server/api/core/items/{match.group(1)}"
+    return None
+
+
+def dspace_bitstream(handle_url: str, fetch: FetchJson) -> str | None:
+    """Item page -> item -> ORIGINAL bundle -> first (PDF) bitstream content link (DSpace 7 REST)."""
+    api = dspace_item_api(handle_url)
+    if not api:
+        return None
+    item = fetch(api)
     bundles_href = (((item or {}).get("_links") or {}).get("bundles") or {}).get("href")
     if not bundles_href:
         return None

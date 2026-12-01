@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 import re
 import sys
 import time
@@ -138,6 +139,12 @@ def download_pdf(
             message="The URL host is not in the configured provider domain list.",
         )
 
+    if not pdf_url:
+        # DSpace 7 item pages render their file list in JavaScript; the REST API names the bitstream.
+        pdf_url, blocked = _dspace7_pdf_url(source_url, timeout_seconds=min(timeout_seconds, 20))
+        if blocked:
+            return _blocked_failure(provider, source_url, resolved_download_dir)
+
     if pdf_url:
         return _download_pdf_direct(
             source_url, pdf_url, provider, resolved_download_dir, timeout_seconds,
@@ -167,6 +174,62 @@ def download_pdf(
         source_url, proxy_url, provider, resolved_download_dir,
         resolved_profile_dir, browser_channel, timeout_seconds, headless,
         playwright_factory,
+    )
+
+
+def _dspace7_pdf_url(source_url: str, *, timeout_seconds: int) -> tuple[str | None, bool]:
+    """(bitstream content URL, blocked) for a DSpace 7 `/items/<uuid>` page; (None, False) otherwise.
+
+    The repository is open, so the REST API is read without the proxy. A bot-check page in place
+    of the JSON is reported as blocked (NCSU, observed 2026-12-01) and never retried.
+    """
+    from scholarly_access_agent.resolve import ITEMS_PATH, dspace_bitstream
+
+    if not ITEMS_PATH.search(urlparse(source_url).path):
+        return None, False
+    blocked = False
+
+    def fetch(url: str):
+        nonlocal blocked
+        result = _fetch(url, timeout_seconds=timeout_seconds)
+        try:
+            return json.loads(result.body.decode("utf-8"))
+        except (UnicodeDecodeError, ValueError):
+            blocked = blocked or _is_bot_page(result.url, result.headers, result.body)
+            return None
+
+    try:
+        return dspace_bitstream(source_url, fetch), blocked
+    except HTTPError as exc:
+        try:
+            head = exc.read(20000) if exc.fp else b""
+        except Exception:
+            head = b""
+        return None, is_bot_challenge_response(exc.code, dict(exc.headers or {}), head)
+    except (URLError, OSError, ValueError):
+        return None, blocked
+
+
+def _is_bot_page(url: str, headers: Mapping[str, str], body: bytes) -> bool:
+    """True when a non-PDF answer is a bot-check page rather than an ordinary HTML page."""
+    if not body:
+        return False
+    page = _parse_html(body, headers)
+    snapshot = PageSnapshot(url=url, title=page.title, body_text=page.text)
+    return detect_bot_challenge(snapshot).required
+
+
+def _non_pdf_failure(provider, source_url, download_dir, url, headers, body, message) -> PdfDownloadResult:
+    if _is_bot_page(url, headers, body):
+        return _blocked_failure(provider, source_url, download_dir, pdf_url=url)
+    return _failure(
+        provider=provider,
+        source_url=source_url,
+        download_dir=download_dir,
+        status="download_failed",
+        pdf_url=url,
+        reason="download_failed",
+        message=message,
     )
 
 
@@ -294,15 +357,8 @@ def _download_pdf_direct(
         )
 
     if not _is_pdf_response(pdf.url, pdf.headers, pdf.body):
-        return _failure(
-            provider=provider,
-            source_url=source_url,
-            download_dir=download_dir,
-            status="download_failed",
-            pdf_url=pdf.url,
-            reason="download_failed",
-            message="The provided PDF URL did not return PDF content.",
-        )
+        return _non_pdf_failure(provider, source_url, download_dir, pdf.url, pdf.headers, pdf.body,
+                                "The provided PDF URL did not return PDF content.")
 
     return _save_pdf(provider, source_url, pdf.url, pdf.body, download_dir)
 
@@ -347,15 +403,8 @@ def _download_pdf_direct_playwright(
                 )
 
             if not _is_pdf_response(pdf_resp.url, pdf_headers, pdf_body):
-                return _failure(
-                    provider=provider,
-                    source_url=source_url,
-                    download_dir=download_dir,
-                    status="download_failed",
-                    pdf_url=pdf_resp.url,
-                    reason="download_failed",
-                    message="The provided PDF URL did not return PDF content.",
-                )
+                return _non_pdf_failure(provider, source_url, download_dir, pdf_resp.url, pdf_headers,
+                                        pdf_body, "The provided PDF URL did not return PDF content.")
 
             return _save_pdf(provider, source_url, pdf_resp.url, pdf_body, download_dir)
         finally:
@@ -436,15 +485,8 @@ def _download_via_urllib(
         )
 
     if not _is_pdf_response(pdf.url, pdf.headers, pdf.body):
-        return _failure(
-            provider=provider,
-            source_url=source_url,
-            download_dir=download_dir,
-            status="download_failed",
-            pdf_url=pdf.url,
-            reason="download_failed",
-            message="The discovered PDF link did not return PDF content.",
-        )
+        return _non_pdf_failure(provider, source_url, download_dir, pdf.url, pdf.headers, pdf.body,
+                                "The discovered PDF link did not return PDF content.")
 
     return _save_pdf(provider, source_url, pdf.url, pdf.body, download_dir)
 
@@ -1051,6 +1093,13 @@ def _derive_for_url(page_url: str) -> list[PdfCandidate]:
         out.append(f"{origin}{path.rstrip('/')}/pdf")
     elif "peerj" in host:
         out.append(f"{origin}{path.rstrip('/')}.pdf")
+    elif host.endswith("qucosa.de"):
+        # Qucosa (Saxon repositories) builds the "Volltext (PDF)" link client-side; the first
+        # attachment of a record is served at /api/<id>/attachment/ATT-0/ (observed 2026-12-01).
+        record = re.match(r"/id/(qucosa(?::|%3A)\d+)/?$", path, flags=re.IGNORECASE)
+        if record:
+            ident = re.sub(r"(?i):|%3a", "%3A", record.group(1))
+            out.append(f"{origin}/api/{ident}/attachment/ATT-0/")
 
     return [PdfCandidate(href=href, text="(derived)", context="") for href in out]
 

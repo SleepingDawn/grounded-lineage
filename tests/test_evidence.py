@@ -96,6 +96,35 @@ class LintTests(unittest.TestCase):
         arxiv_only = rec(paper_id="arXiv:2607.11384", version="preprint", access="excerpts")
         self.assertNotIn("preprint_without_reason", rules(lint_record(arxiv_only, "x.json")))
 
+    def test_version_read_values(self):
+        self.assertIn("version_read_invalid", rules(lint_record(rec(version_read="postprint"), "x.json"), "error"))
+        for kind in evidence.VERSION_READ:
+            self.assertNotIn("version_read_invalid", rules(lint_record(rec(version_read=kind), "x.json")), kind)
+
+    def test_accepted_manuscript_with_journal_doi_needs_a_reason(self):
+        # park2018aem, 2026-12-01: the Wiley version gave 403, the accepted manuscript was read
+        record = rec(paper_id="10.1002/aelm.201800091", version_read="accepted",
+                     version="accepted manuscript (Qucosa)")
+        self.assertIn("non_journal_version_without_reason", rules(lint_record(record, "x.json"), "error"))
+        ok = dict(record, preprint_fallback_reason="access_restricted")
+        self.assertNotIn("non_journal_version_without_reason", rules(lint_record(ok, "x.json")))
+        published = rec(version_read="published")
+        self.assertNotIn("non_journal_version_without_reason", rules(lint_record(published, "x.json")))
+
+    def test_version_read_inferred_from_free_text_warns_only(self):
+        record = rec(paper_id="10.1002/aelm.201800091", version="accepted manuscript (postprint), Qucosa")
+        found = lint_record(record, "x.json")
+        self.assertIn("non_journal_version_without_reason", rules(found, "warning"))
+        self.assertEqual(evidence.version_read(record), "accepted")
+        self.assertEqual(evidence.version_read(rec(version="publisher PDF")), "published")
+        self.assertEqual(evidence.version_read(rec(version="arXiv 2401.11427v2")), "preprint")
+        self.assertEqual(evidence.version_read(rec(version="PhD thesis, OSTI scan")), "thesis")
+        self.assertEqual(evidence.version_read(rec(version="")), "unknown")
+
+    def test_version_read_conflicting_with_text_warns(self):
+        record = rec(version_read="published", version="arXiv 2401.11427v2 (HTML)")
+        self.assertIn("version_read_conflict", rules(lint_record(record, "x.json"), "warning"))
+
     def test_warnings_and_preliminary_info(self):
         found = lint_record(rec(read_via=None, venue_type=None, evidence_role=None), "x.json")
         self.assertTrue({"read_via_missing", "venue_type_missing", "evidence_role_missing"} <= rules(found, "warning"))

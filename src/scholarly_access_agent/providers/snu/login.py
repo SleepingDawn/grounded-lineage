@@ -93,6 +93,7 @@ CHALLENGE_TITLES = (
     "please wait",
     "잠시만 기다리십시오",  # Cloudflare (ko), observed on ScienceDirect
     "잠시만 기다려 주세요",
+    "bot detection",  # NC State library repository, served with HTTP 200 (observed 2026-12-01)
 )
 CHALLENGE_TEXT_MARKERS = (
     "verify you are human",
@@ -107,6 +108,9 @@ CHALLENGE_TEXT_MARKERS = (
     "cloudflare_error_1000",  # Cloudflare 1000-series block box (ScienceDirect, observed 2026-11-20)
     "사람인지 확인",  # "verify you are human" (ko)
 )
+# Pairs that mark a block page only together: "access denied" alone is also a paywall phrase.
+# NC State's repository answered its REST API with "Bot Detection" / "Access Denied" (2026-12-01).
+CHALLENGE_TEXT_PAIRS = (("bot detection", "access denied"),)
 BOT_CHALLENGE_MESSAGE = (
     "Publisher bot check (e.g. Cloudflare) blocked automated access. This is not an SNU login "
     "problem and renewing the login does not help; it is not bypassed. Use the open-copy "
@@ -128,7 +132,11 @@ def detect_bot_challenge(snapshot: PageSnapshot) -> LoginDetection:
     title = snapshot.title.strip().lower().rstrip(".… ")
     if any(title.startswith(marker) for marker in CHALLENGE_TITLES):
         return _bot_challenge()
-    if _contains_any(snapshot.body_text.lower(), CHALLENGE_TEXT_MARKERS):
+    body = snapshot.body_text.lower()
+    if _contains_any(body, CHALLENGE_TEXT_MARKERS):
+        return _bot_challenge()
+    page = f"{title}\n{body}"
+    if any(all(part in page for part in pair) for pair in CHALLENGE_TEXT_PAIRS):
         return _bot_challenge()
     return LoginDetection(required=False)
 

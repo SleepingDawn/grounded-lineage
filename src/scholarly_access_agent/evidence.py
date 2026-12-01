@@ -31,6 +31,9 @@ BODY_MODES = ("pages", "sections", "figure")
 EXCERPT_MODES = ("terms", "caption")
 READ_VIA = ("read_pdf", "read_url", "web_summary", "citing_paper", "manual", "none")
 PRELIMINARY_VENUES = ("conference_abstract", "preprint")
+# Which version of the work the reader actually read. `version` stays free text for the details.
+VERSION_READ = ("published", "accepted", "submitted", "preprint", "thesis", "compilation", "unknown")
+NON_JOURNAL_VERSIONS = ("accepted", "submitted", "preprint")
 PRELIMINARY_ACCESS = ("excerpts", "secondary", "abstract_only")
 
 LABEL_BODY = "본문 확인"
@@ -90,6 +93,31 @@ def _is_preprint_version(version: Any) -> bool:
         return False
     # "publisher PDF ...; arXiv fallback not needed", "Journal version via PMC ... from arXiv" are not preprint reads
     return not re.search(r"publisher|journal version (via|read)|version of record|typeset", text)
+
+
+def _version_from_text(version: Any) -> str:
+    text = str(version or "").strip().lower()
+    if not text:
+        return "unknown"
+    if _is_preprint_version(text):
+        return "preprint"
+    if re.search(r"accepted|postprint|author'?s? (accepted )?manuscript|\baam\b", text):
+        return "accepted"
+    if re.search(r"\bsubmitted\b", text):
+        return "submitted"
+    if re.search(r"thesis|dissertation", text):
+        return "thesis"
+    if re.search(r"publisher|version of record|journal|typeset|\bvor\b", text):
+        return "published"
+    return "unknown"
+
+
+def version_read(record: dict) -> str:
+    """The version read, from `version_read` when valid, else inferred from the free-text `version`."""
+    value = record.get("version_read")
+    if value in VERSION_READ:
+        return value
+    return _version_from_text(record.get("version"))
 
 
 def _route_has_dated_journal_retry(route: Any) -> bool:
@@ -209,6 +237,8 @@ def lint_record(record: Any, file: str) -> list[dict[str, str]]:
                 err("preprint_without_reason", f"version is a preprint but the record has journal DOI {doi} "
                     "and no preprint_fallback_reason")
 
+    out.extend(_lint_version_read(record, file))
+
     if read_via in (None, ""):
         warn("read_via_missing", f"read_via is missing (one of {', '.join(READ_VIA)})")
     elif read_via not in READ_VIA:
@@ -228,6 +258,33 @@ def lint_record(record: Any, file: str) -> list[dict[str, str]]:
     if venue in PRELIMINARY_VENUES or access in PRELIMINARY_ACCESS:
         why = f"venue_type {venue}" if venue in PRELIMINARY_VENUES else f"access {access}"
         out.append(_finding("info", file, "preliminary_evidence", f"예비 근거 only ({why})"))
+    return out
+
+
+def _lint_version_read(record: dict, file: str) -> list[dict[str, str]]:
+    """`version_read` names the version read; journal-first needs a reason for any other version."""
+    out: list[dict[str, str]] = []
+    explicit = record.get("version_read")
+    if explicit not in (None, "") and explicit not in VERSION_READ:
+        out.append(_finding("error", file, "version_read_invalid",
+                            f"version_read {explicit!r} is not one of {', '.join(VERSION_READ)}"))
+        return out
+    if explicit not in (None, ""):
+        from_text = _version_from_text(record.get("version"))
+        if from_text not in ("unknown", explicit):
+            out.append(_finding("warning", file, "version_read_conflict",
+                                f"version_read {explicit!r} but version text reads as {from_text!r}"))
+    kind = version_read(record)
+    # Preprint reads keep their own rule (preprint_without_reason) when inferred from the text.
+    if kind not in NON_JOURNAL_VERSIONS or (kind == "preprint" and explicit in (None, "")):
+        return out
+    doi = _journal_doi(record)
+    reason = record.get("preprint_fallback_reason")
+    if doi and (reason is None or str(reason).strip().lower() in ("", "null", "none")):
+        level = "error" if explicit else "warning"
+        out.append(_finding(level, file, "non_journal_version_without_reason",
+                            f"{kind} version read but the record has journal DOI {doi}; set "
+                            "preprint_fallback_reason (unavailable/access_restricted/tool_error/supplement)"))
     return out
 
 
