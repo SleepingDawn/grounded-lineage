@@ -8,7 +8,12 @@
 """
 from __future__ import annotations
 
+import argparse
+import errno
 import json
+import os
+import socket
+import ssl
 import threading
 import time
 from urllib.error import HTTPError, URLError
@@ -43,9 +48,15 @@ def short(wid: str) -> str:
     return wid.rsplit("/", 1)[-1]
 
 
+def _public_mode() -> bool:
+    return os.environ.get("GROUNDED_LINEAGE_OPENALEX_PUBLIC") == "1"
+
+
 def api_key() -> str | None:
     from .workspace import user_env
 
+    if _public_mode():
+        return None
     return user_env("OPENALEX_API_KEY")
 
 
@@ -57,6 +68,47 @@ def _request(params: dict, timeout: int = 60, endpoint: str = "works") -> tuple[
             return resp.status, dict(resp.headers), json.loads(resp.read().decode("utf-8"))
     except HTTPError as exc:  # status codes are handled by the caller
         return exc.code, dict(exc.headers or {}), {}
+
+
+def _network_failure(exc: OSError) -> str:
+    reason = exc.reason if isinstance(exc, URLError) else exc
+    if isinstance(reason, PermissionError) or getattr(reason, "errno", None) in (errno.EACCES, errno.EPERM, 10013):
+        return "network access denied before receiving HTTP"
+    if isinstance(reason, socket.gaierror):
+        return "DNS resolution failed"
+    if isinstance(reason, ssl.SSLError):
+        return "TLS connection failed"
+    if isinstance(reason, TimeoutError):
+        return "network connection timed out"
+    return "network connection failed before receiving HTTP"
+
+
+def main(argv=None) -> int:
+    """Probe the works list once, using the same client as lineage collection."""
+    parser = argparse.ArgumentParser(prog="lineage openalex-check", description=main.__doc__)
+    parser.parse_args(argv)
+    key = api_key()
+    mode = "authenticated" if key else "public"
+    params = {"per-page": 1, "select": "id"}
+    if key:
+        params["api_key"] = key
+    try:
+        status, _, body = _request(params, timeout=10)
+    except OSError as exc:
+        print(json.dumps({"ok": False, "mode": mode, "network_error": _network_failure(exc)}))
+        return 1
+    except ValueError:
+        print(json.dumps({"ok": False, "mode": mode, "response_error": "invalid JSON response"}))
+        return 1
+    works = body.get("results") if isinstance(body, dict) else None
+    if status == 200 and not isinstance(works, list):
+        print(json.dumps({"ok": False, "mode": mode, "http_status": status,
+                          "response_error": "invalid works response"}))
+        return 1
+    count = len(works) if isinstance(works, list) else 0
+    ok = status == 200 and count > 0
+    print(json.dumps({"ok": ok, "mode": mode, "http_status": status, "works_returned": count}))
+    return 0 if ok else 1
 
 
 _THROTTLE = threading.Lock()
@@ -78,12 +130,19 @@ def get(params: dict, tries: int = 8, sleep=time.sleep, endpoint: str = "works")
     key = api_key()
     if key:
         params = {**params, "api_key": key}
+    elif _public_mode() and "api_key" in params:
+        params = {name: value for name, value in params.items() if name != "api_key"}
     status = None
+    network_error = None
     for i in range(tries):
         _throttle(sleep)
         try:
             status, headers, body = _request(params) if endpoint == "works" else _request(params, endpoint=endpoint)
-        except (URLError, TimeoutError, OSError):
+            network_error = None
+        except OSError as exc:
+            network_error = _network_failure(exc)
+            if network_error == "network access denied before receiving HTTP":
+                raise OpenAlexError(f"OpenAlex: {network_error}") from None
             status, headers, body = None, {}, {}
         if status == 200:
             sleep(0.12)  # stay under ~10 requests/s
@@ -100,7 +159,8 @@ def get(params: dict, tries: int = 8, sleep=time.sleep, endpoint: str = "works")
             sleep(wait)
         else:
             sleep(2 * (i + 1))
-    raise OpenAlexError(f"OpenAlex request failed (HTTP {status}) after {tries} tries "
+    failure = network_error or f"HTTP {status}"
+    raise OpenAlexError(f"OpenAlex request failed ({failure}) after {tries} tries "
                         f"(filter={str(params.get('filter', ''))[:80]!r})")
 
 

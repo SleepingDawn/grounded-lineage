@@ -7,6 +7,7 @@ import tempfile
 import unittest
 from pathlib import Path
 from unittest import mock
+from urllib.error import URLError
 
 from scholarly_access_agent.lineage import analyze, openalex, page, query_test, report, topic
 from scholarly_access_agent.lineage.cli import main as lineage_main
@@ -65,6 +66,44 @@ def quiet():
 
 
 class OpenAlexClientTests(unittest.TestCase):
+    def test_public_mode_ignores_a_configured_key(self):
+        with mock.patch.dict(os.environ, {
+            "GROUNDED_LINEAGE_OPENALEX_PUBLIC": "1", "OPENALEX_API_KEY": "test-key",
+        }), mock.patch.object(openalex, "_request", return_value=(200, {}, {})) as request:
+            openalex.get({"per-page": 1, "api_key": "caller-key"}, sleep=lambda _: None)
+        request.assert_called_once_with({"per-page": 1})
+
+    def test_denied_network_connection_is_diagnosed_without_retrying(self):
+        denied = URLError(PermissionError(13, "private transport detail"))
+        with mock.patch.object(openalex, "_request", side_effect=denied) as request:
+            with self.assertRaisesRegex(openalex.OpenAlexError, "network access denied") as error:
+                openalex.get({"per-page": 1}, sleep=lambda _: None)
+        request.assert_called_once()
+        self.assertNotIn("private transport detail", str(error.exception))
+
+    def test_connection_check_reports_public_http_response(self):
+        with mock.patch.dict(os.environ, {
+            "GROUNDED_LINEAGE_OPENALEX_PUBLIC": "1", "OPENALEX_API_KEY": "test-key",
+        }), mock.patch.object(openalex, "_request", return_value=(200, {}, {"results": [{"id": "W1"}]})) as request:
+            with quiet() as output:
+                self.assertEqual(lineage_main(["openalex-check"]), 0)
+        self.assertNotIn("api_key", request.call_args.args[0])
+        self.assertEqual(json.loads(output.getvalue()), {
+            "ok": True, "mode": "public", "http_status": 200, "works_returned": 1,
+        })
+
+    def test_connection_check_reports_http_failure(self):
+        with mock.patch.object(openalex, "_request", return_value=(401, {}, {})):
+            with quiet() as output:
+                self.assertEqual(lineage_main(["openalex-check"]), 1)
+        self.assertEqual(json.loads(output.getvalue())["http_status"], 401)
+
+    def test_connection_check_rejects_unexpected_response_shape(self):
+        with mock.patch.object(openalex, "_request", return_value=(200, {}, {"results": None})):
+            with quiet() as output:
+                self.assertEqual(lineage_main(["openalex-check"]), 1)
+        self.assertEqual(json.loads(output.getvalue())["response_error"], "invalid works response")
+
     def test_long_retry_after_raises_quota_exhausted(self):
         with mock.patch.object(openalex, "_request", return_value=(429, {"Retry-After": "70000"}, {})):
             with self.assertRaises(openalex.QuotaExhausted):

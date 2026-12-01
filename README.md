@@ -140,6 +140,8 @@ Per-publisher retrieval routes: `skills/snu-library-scholarly-access/references/
 
 A spent OpenAlex daily quota stops a lineage command with exit code 3; caches are kept, so rerunning resumes.
 
+Run `scholarly-access-agent lineage openalex-check` to check the same API route used by collection. The command reports an HTTP status or the type of connection failure. Set `GROUNDED_LINEAGE_OPENALEX_PUBLIC=1` for a connection check or a bounded collection that sends no stored API key. In PowerShell, set it for the current process with `$env:GROUNDED_LINEAGE_OPENALEX_PUBLIC = '1'`. A pre-HTTP network denial calls for an execution environment with authorized outbound access. The public option controls credentials and uses OpenAlex's public quota.
+
 ## Evidence honesty rules
 
 - **Journal first.** Read the version of record before the arXiv/preprint; label every record with the version actually read and why a preprint was used.
