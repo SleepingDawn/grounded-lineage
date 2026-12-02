@@ -283,7 +283,8 @@ def build_parser() -> argparse.ArgumentParser:
     )
     subcommands.add_parser(
         "papers",
-        help="Cross-topic paper index over every topic's evidence records (index).",
+        help="Cross-topic paper index over every topic's evidence records "
+             "(index, lookup, reuse, ratings-plan, ratings-record).",
         add_help=False,
     )
     subcommands.add_parser(

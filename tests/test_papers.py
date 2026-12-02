@@ -417,6 +417,13 @@ class PapersIndexTest(unittest.TestCase):
         with mock.patch.object(Path, "stat", vanish):
             self.assertEqual(papers._recover(self.root), [])
 
+    def test_cli_help_lists_every_papers_subcommand(self):
+        from scholarly_access_agent.cli import build_parser
+        group = next(a for a in build_parser()._actions if getattr(a, "choices", None) and "papers" in a.choices)
+        help_text = next(c.help for c in group._choices_actions if c.dest == "papers")
+        for name in ("index", "lookup", "reuse", "ratings-plan", "ratings-record"):
+            self.assertIn(name, help_text)
+
     def test_cli_index_json(self):
         self.put("A", "x", record(doi="10.1234/x"))
         from scholarly_access_agent.cli import main as cli_main
