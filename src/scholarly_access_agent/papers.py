@@ -17,9 +17,9 @@ from pathlib import Path
 from typing import Any
 
 from . import evidence, handoff
+from .papers_ratings import INDEX_DIR, RATINGS_FILE, plan_ratings, rate_work, record_ratings, load_ledger, usage_rating  # noqa: F401
 
-INDEX_DIR = "_papers"
-CARRY: tuple[str, ...] = ()  # files in the old _papers/ copied into the new one (Task 7: readcube_ratings.json)
+CARRY: tuple[str, ...] = (RATINGS_FILE,)  # files in the old _papers/ copied into the new one
 KINDS = ("doi", "arxiv", "openalex")
 CLIP = 300
 STALE_SECONDS = 3600  # temp/old dirs younger than this may belong to a concurrent run
@@ -204,6 +204,7 @@ def build_index(root: Path, today: str | None = None) -> dict:
             "year": next((d["year"] for d in datas if d.get("year")), None),
             "slug": slug, "records": rows, "usage_rating": None, "usage_basis": [],
         })
+        rate_work(works[-1], root)
     seen = set()
     for kind, value, left, right in vetoes:
         names = sorted({f"{left['topic']}/{left['stem']}", f"{right['topic']}/{right['stem']}"})
@@ -503,12 +504,31 @@ def main(argv=None) -> int:
     ru.add_argument("--into", required=True, help="target topic folder")
     ru.add_argument("--stem", help="stem for the copy (default: the source stem)")
     ru.add_argument("--root", help="research root (default: SNU_RESEARCH_ROOT)")
+    rp = sub.add_parser("ratings-plan", help="Plan ReadCube usage ratings against the ratings now in ReadCube.")
+    rp.add_argument("--current", required=True, help="JSON file: DOI -> {item_id, rating or null}")
+    rp.add_argument("--root", help="research root (default: SNU_RESEARCH_ROOT)")
+    rr = sub.add_parser("ratings-record", help="Record ratings that were written to ReadCube.")
+    rr.add_argument("--applied", required=True, help="JSON file: list of {item_id, rating}")
+    rr.add_argument("--root", help="research root (default: SNU_RESEARCH_ROOT)")
     args = ap.parse_args(argv)
     from .lineage.workspace import research_root
     root = Path(args.root) if args.root else research_root()
     if not root.is_dir():
         print(f"research root not found: {root}", file=sys.stderr)
         return 2
+    if args.command in ("ratings-plan", "ratings-record"):
+        path = Path(args.current if args.command == "ratings-plan" else args.applied)
+        try:
+            data = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, ValueError) as exc:
+            print(f"cannot read {path}: {exc}", file=sys.stderr)
+            return 2
+        if args.command == "ratings-plan":
+            print(json.dumps(plan_ratings(build_index(root), data, load_ledger(root)), ensure_ascii=False, indent=1))
+        else:
+            record_ratings(root, data, date.today().isoformat())
+            print(f"recorded {len(data)} ratings -> {root / INDEX_DIR / RATINGS_FILE}")
+        return 0
     if args.command == "lookup":
         ids = list(args.ids)
         if args.file:

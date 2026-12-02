@@ -443,5 +443,138 @@ class PapersLookupReuseTest(unittest.TestCase):
         self.assertIn("already exists", err.getvalue())
 
 
+class PapersRatingTest(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name)
+
+    def put(self, topic, stem, data):
+        folder = self.root / topic / "evidence"
+        folder.mkdir(parents=True, exist_ok=True)
+        (folder / f"{stem}.json").write_text(json.dumps(data), encoding="utf-8")
+
+    def report(self, topic, text):
+        (self.root / topic).mkdir(parents=True, exist_ok=True)
+        (self.root / topic / "README.md").write_text(text, encoding="utf-8")
+
+    def lineage(self, topic, data):
+        (self.root / topic).mkdir(parents=True, exist_ok=True)
+        (self.root / topic / "lineage.json").write_text(json.dumps(data), encoding="utf-8")
+
+    def rate(self, topic, stem):
+        index = papers.build_index(self.root)
+        row = next(r for w in index["works"] for rec in w["records"] for r in [rec, *rec["reused"]]
+                   if r["topic"] == topic and r["stem"] == stem)
+        return papers.usage_rating(row, self.root / topic)
+
+    def test_usage_rating_levels(self):
+        self.put("T", "five", record(doi="10.1234/five"))
+        self.put("T", "five_b", record(doi="10.1234/fiveb"))
+        self.put("T", "four", record(doi="10.1234/four"))
+        self.put("T", "three", record(doi="10.1234/three", access="excerpts"))
+        self.put("T", "two", record(doi="10.1234/two", access="abstract_only"))
+        self.put("T", "one", record(doi="10.1234/one"))
+        self.report("T", "Text [@four, p.3] and [@three; @two#r1]\n```\n[@one]\n```\n")
+        self.lineage("T", {"nodes": [{"key": True, "evidence": "five", "ref": 1},
+                                     {"key": False, "evidence": "five_b", "ref": 2}],
+                           "verdict": [{"points": ["Main finding [2]."]}], "trends": []})
+        for stem, number, word in [("five", 5, "key"), ("five_b", 5, "verdict"), ("four", 4, "본문 확인"),
+                                   ("three", 3, "발췌 확인"), ("two", 2, "초록만 확인"), ("one", 1, "not cited")]:
+            rating, basis = self.rate("T", stem)
+            self.assertEqual(rating, number, stem)
+            self.assertIn(word, basis, stem)
+
+    def test_missing_report_and_lineage_mean_not_cited(self):
+        self.put("T", "a", record(doi="10.1234/a"))
+        self.assertEqual(self.rate("T", "a")[0], 1)
+
+    def test_trends_point_with_ref_gives_five(self):
+        self.put("T", "a", record(doi="10.1234/a"))
+        self.lineage("T", {"nodes": [{"key": False, "evidence": "a", "ref": 7}], "verdict": [],
+                           "trends": [{"points": ["rising [3, 7]"]}]})
+        self.assertEqual(self.rate("T", "a")[0], 5)
+
+    def test_work_rating_is_max_over_topics(self):
+        self.put("A", "a", record(doi="10.1234/x", access="abstract_only"))
+        self.put("B", "b", record(doi="10.1234/x"))
+        self.report("A", "cited [@a]")
+        self.report("B", "cited [@b]")
+        work = papers.build_index(self.root)["works"][0]
+        self.assertEqual(work["usage_rating"], 4)
+        self.assertTrue(any("B/b" in line for line in work["usage_basis"]))
+
+    def test_reused_copy_counts_under_its_own_topic(self):
+        self.put("A", "s", record(doi="10.1234/x"))
+        self.put("B", "s", record(doi="10.1234/x", reused_from={"topic": "A", "stem": "s", "label": "본문 확인"}))
+        self.report("B", "cited [@s]")
+        work = papers.build_index(self.root)["works"][0]
+        self.assertEqual(work["usage_rating"], 4)
+        self.assertTrue(any("B/s" in line for line in work["usage_basis"]))
+
+    def make_index(self, rating, *dois):
+        return {"works": [{"key": f"doi:{dois[0]}", "ids": {"doi": list(dois), "arxiv": [], "openalex": []},
+                           "usage_rating": rating}]}
+
+    def test_plan_never_overwrites_user_rating(self):
+        idx = self.make_index(3, "10.1234/x")
+        cur = lambda rating: {"10.1234/x": {"item_id": "i1", "rating": rating}}  # noqa: E731
+        ledger = {"i1": {"rating": 4, "date": "2026-01-01"}}
+        plan = papers.plan_ratings(idx, cur(2), ledger)
+        self.assertEqual([x["item_id"] for x in plan["kept_user"]], ["i1"])
+        self.assertFalse(plan["set"])
+        plan = papers.plan_ratings(idx, cur(None), ledger)
+        self.assertEqual(plan["set"], [{"item_id": "i1", "doi": "10.1234/x", "rating": 3}])
+        plan = papers.plan_ratings(idx, cur(4), ledger)  # equals ledger, target differs
+        self.assertEqual(plan["set"], [{"item_id": "i1", "doi": "10.1234/x", "rating": 3}])
+        plan = papers.plan_ratings(idx, cur(3), {})  # equals target, no ledger
+        self.assertEqual([x["item_id"] for x in plan["unchanged"]], ["i1"])
+        plan = papers.plan_ratings(idx, cur(3), {"i1": {"rating": 3, "date": "d"}})
+        self.assertEqual([x["item_id"] for x in plan["unchanged"]], ["i1"])
+        plan = papers.plan_ratings(idx, cur(5), {})  # user rating, no ledger entry
+        self.assertEqual([x["item_id"] for x in plan["kept_user"]], ["i1"])
+
+    def test_plan_matches_any_doi_case_insensitively_and_skips_unrated(self):
+        idx = self.make_index(2, "10.1234/a", "10.1234/b")
+        idx["works"].append({"key": "doi:10.1234/n", "ids": {"doi": ["10.1234/n"], "arxiv": [], "openalex": []},
+                             "usage_rating": None})
+        idx["works"].append({"key": "doi:10.1234/m", "ids": {"doi": ["10.1234/m"], "arxiv": [], "openalex": []},
+                             "usage_rating": 1})
+        plan = papers.plan_ratings(idx, {"10.1234/B": {"item_id": "i9", "rating": None},
+                                         "10.1234/n": {"item_id": "i8", "rating": None}}, {})
+        self.assertEqual([x["item_id"] for x in plan["set"]], ["i9"])
+        self.assertEqual([x["key"] for x in plan["not_in_readcube"]], ["doi:10.1234/m"])
+        self.assertEqual(sum(len(v) for v in plan.values()), 2)
+
+    def test_ratings_ledger_survives_reindex(self):
+        self.put("A", "x", record(doi="10.1234/x"))
+        papers.write_index(self.root, papers.build_index(self.root))
+        papers.record_ratings(self.root, [{"item_id": "i1", "rating": 4}], "2026-12-02")
+        papers.record_ratings(self.root, [{"item_id": "i2", "rating": 1}], "2026-12-03")
+        papers.write_index(self.root, papers.build_index(self.root))
+        ledger = json.loads((self.root / "_papers" / "readcube_ratings.json").read_text(encoding="utf-8"))
+        self.assertEqual(ledger, {"i1": {"rating": 4, "date": "2026-12-02"},
+                                  "i2": {"rating": 1, "date": "2026-12-03"}})
+
+    def test_cli_ratings_plan_and_record(self):
+        from scholarly_access_agent.cli import main as cli_main
+        import io
+        from contextlib import redirect_stdout
+        self.put("A", "x", record(doi="10.1234/x"))
+        cur = self.root / "cur.json"
+        cur.write_text(json.dumps({"10.1234/x": {"item_id": "i1", "rating": None}}), encoding="utf-8")
+        buf = io.StringIO()
+        with redirect_stdout(buf):
+            code = cli_main(["papers", "ratings-plan", "--current", str(cur), "--root", str(self.root)])
+        self.assertEqual(code, 0)
+        self.assertEqual(json.loads(buf.getvalue())["set"][0]["rating"], 1)
+        app = self.root / "app.json"
+        app.write_text(json.dumps([{"item_id": "i1", "rating": 1}]), encoding="utf-8")
+        with redirect_stdout(io.StringIO()):
+            code = cli_main(["papers", "ratings-record", "--applied", str(app), "--root", str(self.root)])
+        self.assertEqual(code, 0)
+        self.assertIn("i1", (self.root / "_papers" / "readcube_ratings.json").read_text(encoding="utf-8"))
+
+
 if __name__ == "__main__":
     unittest.main()
