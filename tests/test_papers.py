@@ -144,20 +144,6 @@ class PapersIndexTest(unittest.TestCase):
         index = papers.build_index(self.root)
         self.assertEqual({r["topic"] for w in index["works"] for r in w["records"]}, {"A"})
 
-    def test_write_index_is_atomic(self):
-        self.put("A", "x", record(doi="10.1234/x"))
-        out = papers.write_index(self.root, papers.build_index(self.root))
-        before = (out / "index.json").read_text(encoding="utf-8")
-        self.put("A", "y", record(doi="10.1234/y"))
-        with mock.patch.object(papers, "_write_markdown", side_effect=RuntimeError("boom")):
-            with self.assertRaises(RuntimeError):
-                papers.write_index(self.root, papers.build_index(self.root))
-        self.assertEqual((out / "index.json").read_text(encoding="utf-8"), before)
-        self.assertEqual([p.name for p in self.root.iterdir() if p.name.startswith("_papers")], ["_papers"])
-        # a later good write replaces it
-        papers.write_index(self.root, papers.build_index(self.root))
-        self.assertEqual(len(json.loads((out / "index.json").read_text(encoding="utf-8"))["works"]), 2)
-
     def test_markdown_links(self):
         self.put("A", "x", record(doi="10.1234/X"))
         out = papers.write_index(self.root, papers.build_index(self.root))
@@ -205,265 +191,380 @@ class PapersIndexTest(unittest.TestCase):
                 self.assertEqual(len(work), 1)
                 self.assertEqual((work[0]["key"], work[0]["slug"]), ("doi:10.1234/j", "10.1234-j"))
 
-    def test_swap_failure_restores_old_and_cleans_tmp(self):
-        self.put("A", "x", record(doi="10.1234/x"))
-        out = papers.write_index(self.root, papers.build_index(self.root))
-        before = (out / "index.json").read_text(encoding="utf-8")
-        orig = Path.rename
+    # ------------------------------------------------ in-place writes (changed 2026-12-02 after Dropbox rename locks)
 
-        def fail_new(self, target):
-            if self.name.startswith("_papers.tmp"):
-                raise OSError("no")
-            return orig(self, target)
+    def files(self, folder=None):
+        """relative path -> (bytes, st_mtime_ns) for every file under _papers/."""
+        folder = folder or self.root / "_papers"
+        return {p.relative_to(folder).as_posix(): (p.read_bytes(), p.stat().st_mtime_ns)
+                for p in sorted(folder.rglob("*")) if p.is_file()}
 
-        def fail_aside(self, target):
-            if self.name == "_papers":
-                raise OSError("no")
-            return orig(self, target)
+    def tmp_files(self):
+        return [p.relative_to(self.root).as_posix() for p in self.root.rglob("*.tmp-*")]
 
-        for fake in (fail_new, fail_aside):
-            with mock.patch.object(Path, "rename", fake), self.assertRaises(OSError):
-                papers.write_index(self.root, papers.build_index(self.root))
-            self.assertEqual((out / "index.json").read_text(encoding="utf-8"), before)
-            self.assertEqual([p.name for p in self.root.iterdir() if p.name.startswith("_papers")], ["_papers"])
+    def spy_replace(self):
+        """Patch os.replace to record each target, in order, and still replace."""
+        orig, order = os.replace, []
 
-    def _flaky_tmp_rename(self, error, fails):
-        """Path.rename that raises `error` for the _papers.tmp-* dir (all times if fails is None)."""
-        orig = Path.rename
-        calls = {"n": 0}
+        def spy(src, dst, *a, **k):
+            order.append(Path(dst).relative_to(self.root / "_papers").as_posix())
+            return orig(src, dst, *a, **k)
 
-        def fake(path, target):
-            if path.name.startswith("_papers.tmp"):
-                calls["n"] += 1
-                if fails is None or calls["n"] <= fails:
+        return mock.patch.object(papers.os, "replace", spy), order
+
+    def flaky_replace(self, error, fails, name="index.json"):
+        """os.replace that raises `error` when the target is named `name` (every time if fails is None)."""
+        orig, calls = os.replace, []
+
+        def fake(src, dst, *a, **k):
+            if Path(dst).name == name:
+                calls.append(Path(dst))
+                if fails is None or len(calls) <= fails:
                     raise error
-            return orig(path, target)
+            return orig(src, dst, *a, **k)
 
-        return fake, calls
+        return mock.patch.object(papers.os, "replace", fake), calls
 
-    def test_swap_rename_retries_on_permission_error(self):
+    def build(self, stats=None):
+        return papers.write_index(self.root, papers.build_index(self.root), stats=stats)
+
+    def test_second_build_without_changes_writes_nothing(self):
+        for path in (self.put("A", "x", record(doi="10.1234/x")), self.put("B", "y", record(doi="10.1234/y"))):
+            self.age(path)  # records older than the first build, as on a real root
+        first = {}
+        self.build(first)
+        self.assertEqual((first["written"], first["unchanged"]), (6, 0))  # README, 2 topics, 2 works, index.json
+        before = self.files()
+        patch, order = self.spy_replace()
+        stats = {}
+        with patch:
+            self.build(stats)  # a fresh build_index: new built_epoch, same content
+        self.assertEqual(order, [])
+        self.assertEqual((stats["written"], stats["unchanged"], stats["removed"]), (0, len(before), 0))
+        self.assertEqual(self.files(), before)
+
+    def test_changed_record_rewrites_only_affected_files_index_json_last(self):
+        for path in (self.put("A", "x", record(doi="10.1234/x", title="Old title")),
+                     self.put("A", "y", record(doi="10.1234/y")), self.put("B", "z", record(doi="10.1234/z"))):
+            self.age(path)
+        self.build()
+        before = self.files()
+        self.put("A", "x", record(doi="10.1234/x", title="New title"))
+        patch, order = self.spy_replace()
+        stats = {}
+        with patch:
+            self.build(stats)
+        self.assertEqual(sorted(order), ["index.json", "topics/A.md", "works/10.1234-x.md"])
+        self.assertEqual(order[-1], "index.json")  # the commit point readers rely on comes after all Markdown
+        self.assertEqual(stats["written"], 3)
+        after = self.files()
+        for name in ("README.md", "topics/B.md", "works/10.1234-y.md", "works/10.1234-z.md"):
+            self.assertEqual(after[name], before[name], name)
+        self.assertIn("New title", after["works/10.1234-x.md"][0].decode("utf-8"))
+
+    def test_untouched_record_newer_than_index_rewrites_index_json(self):
+        path = self.put("A", "x", record(doi="10.1234/x"))
+        self.age(path, hours=2)
+        out = self.build()
+        index = json.loads((out / "index.json").read_text(encoding="utf-8"))
+        index["built_epoch"] = time.time() - 3 * 3600  # an index built before the record's last edit
+        (out / "index.json").write_text(json.dumps(index, ensure_ascii=False, indent=1), encoding="utf-8")
+        self.assertTrue(papers.lookup(self.root, ["10.1234/x"])["stale"])
+        patch, order = self.spy_replace()
+        with patch:
+            self.build()
+        self.assertEqual(order, ["index.json"])  # a fresh built_epoch, so lookup stops reporting stale
+        self.assertFalse(papers.lookup(self.root, ["10.1234/x"])["stale"])
+
+    def test_stale_pages_removed_other_files_kept(self):
         self.put("A", "x", record(doi="10.1234/x"))
-        fake, calls = self._flaky_tmp_rename(PermissionError(13, "Access denied"), fails=2)
-        with mock.patch.object(Path, "rename", fake), mock.patch.object(papers.time, "sleep") as sleep:
-            out = papers.write_index(self.root, papers.build_index(self.root))
-        self.assertEqual(calls["n"], 3)
+        gone = self.put("A", "y", record(doi="10.1234/y"))
+        self.put("B", "z", record(doi="10.1234/z"))
+        out = self.build()
+        (out / "mine.txt").write_text("keep", encoding="utf-8")
+        (out / "works" / "notes.txt").write_text("keep", encoding="utf-8")
+        gone.unlink()
+        for f in (self.root / "B" / "evidence").iterdir():
+            f.unlink()
+        (self.root / "B" / "evidence").rmdir()
+        stats = {}
+        self.build(stats)
+        self.assertFalse((out / "works" / "10.1234-y.md").exists())
+        self.assertFalse((out / "works" / "10.1234-z.md").exists())
+        self.assertFalse((out / "topics" / "B.md").exists())
+        self.assertTrue((out / "works" / "10.1234-x.md").is_file())
+        self.assertEqual(stats["removed"], 3)
+        self.assertEqual((out / "mine.txt").read_text(encoding="utf-8"), "keep")
+        self.assertEqual((out / "works" / "notes.txt").read_text(encoding="utf-8"), "keep")
+
+    def test_locked_stale_page_is_a_warning_not_a_failure(self):
+        self.put("A", "x", record(doi="10.1234/x"))
+        gone = self.put("A", "y", record(doi="10.1234/y"))
+        out = self.build()
+        gone.unlink()
+        real = Path.unlink
+
+        def unlink(path, *a, **k):
+            if path.name == "10.1234-y.md":
+                raise PermissionError(13, "Access denied")
+            return real(path, *a, **k)
+
+        stats = {}
+        with mock.patch.object(Path, "unlink", unlink):
+            self.build(stats)
+        self.assertTrue((out / "works" / "10.1234-y.md").exists())
+        self.assertEqual(len(stats["warnings"]), 1)
+        self.assertIn("10.1234-y.md", stats["warnings"][0])
+        self.assertEqual(len(json.loads((out / "index.json").read_text(encoding="utf-8"))["works"]), 1)
+
+    def test_ratings_ledger_is_never_opened_by_write_index(self):
+        self.put("A", "x", record(doi="10.1234/x"))
+        out = self.build()
+        papers.record_ratings(self.root, [{"item_id": "i1", "rating": 4}], "2026-12-02")
+        ledger = out / papers.RATINGS_FILE
+        old = time.time() - 7200
+        os.utime(ledger, (old, old))
+        before = (ledger.read_bytes(), ledger.stat().st_mtime_ns)
+        self.put("A", "y", record(doi="10.1234/y"))  # so this build really writes files
+
+        def guard(real):
+            def call(*a, **k):
+                for arg in a[:2]:
+                    if isinstance(arg, (str, os.PathLike)) and os.fspath(arg).endswith(papers.RATINGS_FILE):
+                        raise AssertionError(f"write_index touched the ledger: {real.__name__}{a}")
+                return real(*a, **k)
+            return call
+
+        import builtins
+        import io
+        import shutil
+        patches = [mock.patch.object(builtins, "open", guard(builtins.open)),
+                   mock.patch.object(io, "open", guard(io.open))]
+        patches += [mock.patch.object(os, n, guard(getattr(os, n)))
+                    for n in ("replace", "rename", "link", "unlink", "remove", "utime")]
+        patches += [mock.patch.object(shutil, n, guard(getattr(shutil, n))) for n in ("copy2", "copyfile", "move")]
+        stats = {}
+        for p in patches:
+            p.start()
+        try:
+            self.build(stats)
+        finally:
+            for p in reversed(patches):
+                p.stop()
+        self.assertGreater(stats["written"], 0)
+        self.assertEqual((ledger.read_bytes(), ledger.stat().st_mtime_ns), before)
+
+    def test_ratings_ledger_survives_many_rebuilds_byte_identical(self):
+        self.put("A", "x", record(doi="10.1234/x"))
+        self.build()
+        papers.record_ratings(self.root, [{"item_id": "i1", "rating": 4}], "2026-12-02")
+        ledger = self.root / "_papers" / papers.RATINGS_FILE
+        before = ledger.read_bytes()
+        for n in range(3):
+            self.put("A", f"r{n}", record(doi=f"10.1234/r{n}"))
+            self.build()
+        self.assertEqual(ledger.read_bytes(), before)
+
+    def test_replace_retries_on_permission_error(self):
+        self.put("A", "x", record(doi="10.1234/x"))
+        patch, calls = self.flaky_replace(PermissionError(13, "Access denied"), fails=2)
+        with patch, mock.patch.object(papers.time, "sleep") as sleep:
+            out = self.build()
+        self.assertEqual(len(calls), 3)
         self.assertEqual(sleep.call_count, 2)
         self.assertEqual(len(json.loads((out / "index.json").read_text(encoding="utf-8"))["works"]), 1)
-        self.assertEqual([p.name for p in self.root.iterdir() if p.name.startswith("_papers")], ["_papers"])
+        self.assertEqual(self.tmp_files(), [])
 
-    def test_persistent_lock_raises_keeps_old_index_and_leaves_no_tmp(self):
+    def test_persistent_lock_raises_keeps_previous_index_json_and_leaves_no_tmp(self):
         self.put("A", "x", record(doi="10.1234/x"))
-        out = papers.write_index(self.root, papers.build_index(self.root))
-        before = (out / "index.json").read_text(encoding="utf-8")
+        out = self.build()
+        before = (out / "index.json").read_bytes()
         self.put("A", "y", record(doi="10.1234/y"))
-        fake, calls = self._flaky_tmp_rename(PermissionError(13, "Access denied"), fails=None)
-        with mock.patch.object(Path, "rename", fake), mock.patch.object(papers.time, "sleep") as sleep:
-            with self.assertRaises(PermissionError):
-                papers.write_index(self.root, papers.build_index(self.root))
-        self.assertEqual(calls["n"], papers.RENAME_ATTEMPTS)
-        self.assertEqual(sleep.call_count, papers.RENAME_ATTEMPTS - 1)
-        self.assertEqual((out / "index.json").read_text(encoding="utf-8"), before)
-        self.assertEqual([p.name for p in self.root.iterdir() if p.name.startswith("_papers")], ["_papers"])
+        patch, calls = self.flaky_replace(PermissionError(13, "Access denied"), fails=None)
+        with patch, mock.patch.object(papers.time, "sleep") as sleep:
+            with self.assertRaises(papers.IndexLockError) as caught:
+                self.build()
+        self.assertIsInstance(caught.exception, PermissionError)
+        self.assertEqual(Path(caught.exception.filename), out / "index.json")
+        self.assertEqual(len(calls), papers.REPLACE_ATTEMPTS)
+        self.assertEqual(sleep.call_count, papers.REPLACE_ATTEMPTS - 1)
+        self.assertEqual((out / "index.json").read_bytes(), before)
+        self.assertEqual(self.tmp_files(), [])
 
-    def test_planned_rename_wait_is_about_thirty_seconds(self):
-        planned = papers.rename_wait_budget()
+    def test_planned_replace_wait_is_about_thirty_seconds(self):
+        planned = papers.replace_wait_budget()
         self.assertTrue(25 <= planned <= 35, planned)
-        fake, _ = self._flaky_tmp_rename(PermissionError(13, "Access denied"), fails=None)
         self.put("A", "x", record(doi="10.1234/x"))
-        with mock.patch.object(Path, "rename", fake), mock.patch.object(papers.time, "sleep") as sleep:
+        patch, _ = self.flaky_replace(PermissionError(13, "Access denied"), fails=None)
+        with patch, mock.patch.object(papers.time, "sleep") as sleep:
             with self.assertRaises(PermissionError):
-                papers.write_index(self.root, papers.build_index(self.root))
+                self.build()
         slept = [c.args[0] for c in sleep.call_args_list]
         self.assertEqual(slept[0], 0.1)  # exponential start unchanged
         self.assertAlmostEqual(sum(slept), planned)  # what the loop really sleeps is what is announced
 
-    def test_non_permission_os_error_is_not_retried(self):
+    def test_non_lock_error_is_not_retried_and_keeps_previous_index_json(self):
         self.put("A", "x", record(doi="10.1234/x"))
-        fake, calls = self._flaky_tmp_rename(FileNotFoundError(2, "gone"), fails=None)
-        with mock.patch.object(Path, "rename", fake), mock.patch.object(papers.time, "sleep") as sleep:
+        out = self.build()
+        before = (out / "index.json").read_bytes()
+        self.put("A", "y", record(doi="10.1234/y"))
+        patch, calls = self.flaky_replace(FileNotFoundError(2, "gone"), fails=None, name="10.1234-y.md")
+        with patch, mock.patch.object(papers.time, "sleep") as sleep:
             with self.assertRaises(FileNotFoundError):
-                papers.write_index(self.root, papers.build_index(self.root))
-        self.assertEqual(calls["n"], 1)
+                self.build()
+        self.assertEqual(len(calls), 1)
         sleep.assert_not_called()
+        self.assertEqual((out / "index.json").read_bytes(), before)  # Markdown failed, so no new commit point
+        self.assertEqual(self.tmp_files(), [])
+        self.build()  # a later good write completes it
+        self.assertEqual(len(json.loads((out / "index.json").read_text(encoding="utf-8"))["works"]), 2)
 
-    def test_cli_index_reports_persistent_lock_without_traceback(self):
+    def test_render_failure_writes_nothing(self):
+        self.put("A", "x", record(doi="10.1234/x"))
+        out = self.build()
+        before = self.files()
+        self.put("A", "y", record(doi="10.1234/y"))
+        with mock.patch.object(papers, "_topic_md", side_effect=RuntimeError("boom")):
+            with self.assertRaises(RuntimeError):
+                self.build()
+        self.assertEqual(self.files(out), before)
+
+    def test_cli_index_reports_files_written_and_unchanged(self):
+        self.age(self.put("A", "x", record(doi="10.1234/x")))
+        from scholarly_access_agent.cli import main as cli_main
+        import io
+        from contextlib import redirect_stdout
+        lines = []
+        for _ in range(2):
+            buf = io.StringIO()
+            with redirect_stdout(buf):
+                self.assertEqual(cli_main(["papers", "index", "--root", str(self.root)]), 0)
+            lines.append(buf.getvalue().splitlines()[0])
+        self.assertIn("1 works, 1 records -> ", lines[0])
+        self.assertIn("(4 files written, 0 unchanged)", lines[0])
+        self.assertIn("(0 files written, 4 unchanged)", lines[1])
+
+    def test_cli_index_lock_message_names_the_file(self):
         self.put("A", "x", record(doi="10.1234/x"))
         from scholarly_access_agent.cli import main as cli_main
         import io
         from contextlib import redirect_stderr, redirect_stdout
-        fake, _ = self._flaky_tmp_rename(PermissionError(13, "Access denied"), fails=None)
+        patch, _ = self.flaky_replace(PermissionError(13, "Access denied"), fails=None)
         out, err = io.StringIO(), io.StringIO()
-        with mock.patch.object(Path, "rename", fake), mock.patch.object(papers.time, "sleep"):
-            with redirect_stdout(out), redirect_stderr(err):
-                code = cli_main(["papers", "index", "--root", str(self.root)])
-        self.assertNotEqual(code, 0)
-        self.assertIn("could not swap _papers into place", err.getvalue())
-        self.assertIn(f"after retrying each rename for about {papers.rename_wait_budget():.0f} s", err.getvalue())
-        self.assertNotIn("Traceback", err.getvalue())
-        self.assertEqual([p.name for p in self.root.iterdir() if p.name.startswith("_papers")], [])
+        with patch, mock.patch.object(papers.time, "sleep"), redirect_stdout(out), redirect_stderr(err):
+            code = cli_main(["papers", "index", "--root", str(self.root)])
+        self.assertEqual(code, 1)
+        text = err.getvalue()
+        self.assertIn(f"could not write {self.root / '_papers' / 'index.json'}", text)
+        self.assertIn(f"about {papers.replace_wait_budget():.0f} s", text)
+        self.assertNotIn("Traceback", text)
+        self.assertEqual(len(text.strip().splitlines()), 1)
+        self.assertEqual(out.getvalue(), "")
 
-    def test_orphaned_old_index_is_restored_not_deleted(self):
+    # ------------------------------------------------ one-time migration from the folder-swap design
+
+    def leftover(self, name, ledger=None, index=None, hours=None):
+        folder = self.root / name
+        folder.mkdir()
+        if ledger is not None:
+            (folder / papers.RATINGS_FILE).write_text(ledger, encoding="utf-8")
+        if index is not None:
+            (folder / "index.json").write_text(index, encoding="utf-8")
+        if hours:
+            for path in folder.iterdir():
+                self.age(path, hours)
+            self.age(folder, hours)
+        return folder
+
+    def test_legacy_old_dir_is_restored_when_papers_is_missing(self):
         self.put("A", "x", record(doi="10.1234/x"))
-        orphan = self.root / "_papers.old-1-2"
-        orphan.mkdir()
-        (orphan / "index.json").write_text('{"orphan": true}', encoding="utf-8")
-        self.age(orphan)
-        orig = Path.rename
-
-        def fail_new(self, target):
-            if self.name.startswith("_papers.tmp"):
-                raise OSError("no")
-            return orig(self, target)
-
-        with mock.patch.object(Path, "rename", fail_new), self.assertRaises(OSError):
-            papers.write_index(self.root, papers.build_index(self.root))
-        self.assertEqual((self.root / "_papers" / "index.json").read_text(encoding="utf-8"), '{"orphan": true}')
-
-    def test_carry_file_survives_from_old_dir(self):
-        orphan = self.root / "_papers.old-1-2"
-        orphan.mkdir()
-        (orphan / "keep.json").write_text("{}", encoding="utf-8")
-        self.age(orphan)
-        self.put("A", "x", record(doi="10.1234/x"))
-        with mock.patch.object(papers, "CARRY", ("keep.json",)):
-            out = papers.write_index(self.root, papers.build_index(self.root))
-        self.assertTrue((out / "keep.json").is_file())
-        self.assertFalse(orphan.exists())
-
-    def test_only_stale_temp_dirs_are_removed(self):
-        self.put("A", "x", record(doi="10.1234/x"))
-        fresh, old = self.root / "_papers.tmp-111", self.root / "_papers.tmp-222"
-        fresh.mkdir()
-        old.mkdir()
-        self.age(old)
-        papers.write_index(self.root, papers.build_index(self.root))
-        self.assertTrue(fresh.exists())
-        self.assertFalse(old.exists())
-
-    def test_fresh_old_dir_is_not_restored_or_deleted(self):
-        self.put("A", "x", record(doi="10.1234/x"))
-        fresh = self.root / "_papers.old-1-2"
-        fresh.mkdir()
-        (fresh / "index.json").write_text('{"fresh": true}', encoding="utf-8")
-        out = papers.write_index(self.root, papers.build_index(self.root))
-        self.assertTrue(fresh.exists())
+        self.leftover("_papers.old-1-2", ledger='{"i1": 1}', index='{"orphan": true}', hours=2)
+        out = self.build()
+        self.assertEqual((out / papers.RATINGS_FILE).read_text(encoding="utf-8"), '{"i1": 1}')
         self.assertIn("works", json.loads((out / "index.json").read_text(encoding="utf-8")))
-
-    def test_moved_aside_dir_is_fresh_and_survives_a_concurrent_recover(self):
-        self.put("A", "x", record(doi="10.1234/x"))
-        out = papers.write_index(self.root, papers.build_index(self.root))
-        self.age(out)  # an old index dir keeps its old mtime when renamed on NTFS
-        seen = {}
-        real = papers._rename_retry
-
-        def spy(src, dst, *a, **k):
-            if src.name.startswith("_papers.tmp"):  # the window: old moved aside, new not yet in place
-                asides = [p for p in self.root.iterdir() if p.name.startswith("_papers.old-")]
-                seen["asides"] = len(asides)
-                seen["age"] = time.time() - asides[0].stat().st_mtime
-                seen["left"] = papers._recover(self.root)  # what a concurrent run would do now
-                seen["final_exists"] = (self.root / "_papers").exists()
-                seen["asides_after"] = len([p for p in self.root.iterdir() if p.name.startswith("_papers.old-")])
-            return real(src, dst, *a, **k)
-
-        with mock.patch.object(papers, "_rename_retry", spy):
-            papers.write_index(self.root, papers.build_index(self.root))
-        self.assertEqual(seen["asides"], 1)
-        self.assertLess(seen["age"], papers.STALE_SECONDS)
-        self.assertEqual(seen["left"], [])
-        self.assertFalse(seen["final_exists"])  # not restored under the first run
-        self.assertEqual(seen["asides_after"], 1)
-        self.assertTrue((self.root / "_papers" / "index.json").is_file())
-
-    def test_carry_reads_a_fresh_old_dir_without_deleting_it(self):
-        fresh = self.root / "_papers.old-1-2"
-        fresh.mkdir()
-        (fresh / "keep.json").write_text("{}", encoding="utf-8")
-        self.put("A", "x", record(doi="10.1234/x"))
-        with mock.patch.object(papers, "CARRY", ("keep.json",)):
-            out = papers.write_index(self.root, papers.build_index(self.root))
-        self.assertTrue((out / "keep.json").is_file())
-        self.assertTrue(fresh.exists())
-
-    def _deny_copies_from(self, *folders):
-        orig = papers.shutil.copy2
-
-        def copy2(src, dst, *a, **k):
-            if Path(src).parent in folders:
-                raise PermissionError(13, "Access denied")
-            return orig(src, dst, *a, **k)
-
-        return mock.patch.object(papers.shutil, "copy2", copy2)
-
-    def test_locked_live_ledger_aborts_the_swap_and_keeps_the_old_index(self):
-        self.put("A", "x", record(doi="10.1234/x"))
-        with mock.patch.object(papers, "CARRY", ("keep.json",)):
-            out = papers.write_index(self.root, papers.build_index(self.root))
-            (out / "keep.json").write_text('{"ledger": 1}', encoding="utf-8")
-            before = (out / "index.json").read_text(encoding="utf-8")
-            self.put("A", "y", record(doi="10.1234/y"))
-            with self._deny_copies_from(out), self.assertRaises(PermissionError):
-                papers.write_index(self.root, papers.build_index(self.root))
-        self.assertEqual((out / "keep.json").read_text(encoding="utf-8"), '{"ledger": 1}')
-        self.assertEqual((out / "index.json").read_text(encoding="utf-8"), before)
         self.assertEqual([p.name for p in self.root.iterdir() if p.name.startswith("_papers")], ["_papers"])
 
-    def test_cli_index_reports_a_locked_live_ledger_as_a_lock_error(self):
-        from scholarly_access_agent.cli import main as cli_main
-        import io
-        from contextlib import redirect_stderr, redirect_stdout
+    def test_legacy_ledger_is_copied_in_newest_first(self):
         self.put("A", "x", record(doi="10.1234/x"))
-        with mock.patch.object(papers, "CARRY", ("keep.json",)):
-            out = papers.write_index(self.root, papers.build_index(self.root))
-            (out / "keep.json").write_text("{}", encoding="utf-8")
-            err = io.StringIO()
-            with self._deny_copies_from(out), redirect_stdout(io.StringIO()), redirect_stderr(err):
-                code = cli_main(["papers", "index", "--root", str(self.root)])
-        self.assertNotEqual(code, 0)
-        self.assertIn("could not swap _papers into place", err.getvalue())
-        self.assertTrue((out / "keep.json").is_file())
+        out = self.build()
+        self.leftover("_papers.old-1-2", ledger='{"from": "old"}', hours=3)
+        tmp = self.leftover("_papers.tmp-9", ledger='{"from": "tmp"}', hours=2)
+        self.build()
+        self.assertEqual((out / papers.RATINGS_FILE).read_text(encoding="utf-8"), '{"from": "tmp"}')
+        self.assertFalse((self.root / "_papers.old-1-2").exists())
+        self.assertFalse(tmp.exists())  # both older than an hour, and the ledger is now safe in _papers
+        self.assertEqual(self.tmp_files(), [])
 
-    def test_locked_fresh_old_dir_falls_through_to_a_later_source(self):
+    def test_legacy_ledger_never_overwrites_an_existing_ledger(self):
         self.put("A", "x", record(doi="10.1234/x"))
-        stuck, good = self.root / "_papers.old-1-2", self.root / "_papers.old-3-4"
-        for folder, tag in ((stuck, "stuck"), (good, "good")):
-            folder.mkdir()
-            (folder / "keep.json").write_text(tag, encoding="utf-8")
-        now = time.time()
-        os.utime(stuck, (now, now))  # newest first: the locked one is tried before the good one
-        os.utime(good, (now - 60, now - 60))
-        with mock.patch.object(papers, "CARRY", ("keep.json",)), self._deny_copies_from(stuck):
-            out = papers.write_index(self.root, papers.build_index(self.root))
-        self.assertEqual((out / "keep.json").read_text(encoding="utf-8"), "good")
+        out = self.build()
+        (out / papers.RATINGS_FILE).write_text('{"mine": 1}', encoding="utf-8")
+        self.leftover("_papers.old-1-2", ledger='{"from": "old"}')  # fresh: newer than ours
+        self.build()
+        self.assertEqual((out / papers.RATINGS_FILE).read_text(encoding="utf-8"), '{"mine": 1}')
 
-    def test_ledger_only_in_a_locked_non_live_source_aborts_instead_of_being_dropped(self):
-        stuck = self.root / "_papers.old-1-2"
-        stuck.mkdir()
-        (stuck / "keep.json").write_text('{"from": "stuck"}', encoding="utf-8")
+    def test_fresh_old_dir_is_not_restored_or_deleted_but_its_ledger_is_copied(self):
         self.put("A", "x", record(doi="10.1234/x"))
-        with mock.patch.object(papers, "CARRY", ("keep.json",)), self._deny_copies_from(stuck):
-            with self.assertRaises(PermissionError):
-                papers.write_index(self.root, papers.build_index(self.root))
-        self.assertTrue((stuck / "keep.json").is_file())
-        self.assertEqual([p.name for p in self.root.iterdir() if p.name.startswith("_papers.tmp")], [])
+        fresh = self.leftover("_papers.old-1-2", ledger='{"i1": 1}', index='{"fresh": true}')
+        out = self.build()
+        self.assertTrue(fresh.exists())  # may belong to a concurrent run of the old version
+        self.assertEqual((fresh / "index.json").read_text(encoding="utf-8"), '{"fresh": true}')
+        self.assertIn("works", json.loads((out / "index.json").read_text(encoding="utf-8")))
+        self.assertEqual((out / papers.RATINGS_FILE).read_text(encoding="utf-8"), '{"i1": 1}')
 
-    def test_carry_falls_through_to_the_next_source_after_a_permission_error(self):
-        first, second = self.root / "first", self.root / "second"
-        for folder, tag in ((first, "first"), (second, "second")):
-            folder.mkdir()
-            (folder / "keep.json").write_text(tag, encoding="utf-8")
-        tmp = self.root / "tmp"
-        tmp.mkdir()
-        orig = papers.shutil.copy2
+    def test_only_leftover_dirs_older_than_an_hour_are_removed(self):
+        self.put("A", "x", record(doi="10.1234/x"))
+        self.build()
+        fresh = [self.leftover("_papers.tmp-111"), self.leftover("_papers.old-3-4")]
+        stale = [self.leftover("_papers.tmp-222", hours=2), self.leftover("_papers.old-5-6", hours=2)]
+        self.build()
+        self.assertTrue(all(p.exists() for p in fresh))
+        self.assertFalse(any(p.exists() for p in stale))
 
-        def copy2(src, dst, *a, **k):
-            if Path(src).parent == first:
+    def test_stale_dir_holding_the_only_ledger_is_kept_when_the_copy_fails(self):
+        self.put("A", "x", record(doi="10.1234/x"))
+        out = self.build()
+        stuck = self.leftover("_papers.old-1-2", ledger='{"i1": 1}', hours=2)
+        real = Path.read_bytes
+
+        def read_bytes(path):
+            if path.parent == stuck:
                 raise PermissionError(13, "Access denied")
-            return orig(src, dst, *a, **k)
+            return real(path)
 
-        with mock.patch.object(papers.shutil, "copy2", copy2):
-            papers._carry("keep.json", [first, second], tmp)
-        self.assertEqual((tmp / "keep.json").read_text(encoding="utf-8"), "second")
+        with mock.patch.object(Path, "read_bytes", read_bytes):
+            self.build()  # never fatal
+        self.assertFalse((out / papers.RATINGS_FILE).exists())
+        self.assertTrue((stuck / papers.RATINGS_FILE).is_file())  # not deleted with the leftovers
+        self.build()  # next run copies it in and then removes the leftover
+        self.assertEqual((out / papers.RATINGS_FILE).read_text(encoding="utf-8"), '{"i1": 1}')
+        self.assertFalse(stuck.exists())
+
+    def test_stray_tmp_files_older_than_an_hour_are_removed(self):
+        self.put("A", "x", record(doi="10.1234/x"))
+        out = self.build()
+        old = [out / "index.json.tmp-1-1", out / "works" / "w.md.tmp-1-2", out / "topics" / "A.md.tmp-1-3"]
+        young = out / "topics" / "B.md.tmp-1-4"
+        for path in [*old, young]:
+            path.write_text("x", encoding="utf-8")
+        for path in old:
+            self.age(path)
+        self.build()
+        self.assertFalse(any(p.exists() for p in old))
+        self.assertTrue(young.exists())
+
+    def test_leftover_vanishing_during_cleanup_does_not_raise(self):
+        ghost = self.root / "_papers.old-9-9"
+        ghost.mkdir()
+        real_stat = Path.stat
+
+        def vanish(self, *a, **k):
+            if self.name == ghost.name:
+                raise FileNotFoundError(self.name)
+            return real_stat(self, *a, **k)
+
+        with mock.patch.object(Path, "stat", vanish):
+            papers._migrate_legacy(self.root)
 
     def test_vanished_record_is_skipped_with_warning(self):
         self.put("A", "x", record(doi="10.1234/x"))
@@ -496,19 +597,6 @@ class PapersIndexTest(unittest.TestCase):
         with mock.patch.object(papers, "scan", scan), mock.patch.object(papers.time, "time", clock):
             papers.build_index(self.root)
         self.assertLess(order.index("time"), order.index("scan"))
-
-    def test_dir_vanishing_during_scan_does_not_raise(self):
-        ghost = self.root / "_papers.old-9-9"
-        ghost.mkdir()
-        real_stat = Path.stat
-
-        def vanish(self, *a, **k):
-            if self.name == ghost.name:
-                raise FileNotFoundError(self.name)
-            return real_stat(self, *a, **k)
-
-        with mock.patch.object(Path, "stat", vanish):
-            self.assertEqual(papers._recover(self.root), [])
 
     def test_cli_help_lists_every_papers_subcommand(self):
         from scholarly_access_agent.cli import build_parser
@@ -691,7 +779,14 @@ class PapersLookupReuseTest(unittest.TestCase):
             with redirect_stdout(io.StringIO()), redirect_stderr(err):
                 code = cli_main(["papers", "lookup", "10.1234/x", "--rebuild", "--root", str(self.root)])
         self.assertEqual(code, 1)
-        self.assertIn("could not swap _papers into place", err.getvalue())
+        self.assertIn("could not write the _papers index (Windows file lock", err.getvalue())
+        locked = papers.IndexLockError(13, "Access denied", str(self.root / "_papers" / "topics" / "A.md"))
+        err = io.StringIO()
+        with mock.patch.object(papers, "write_index", side_effect=locked):
+            with redirect_stdout(io.StringIO()), redirect_stderr(err):
+                code = cli_main(["papers", "lookup", "10.1234/x", "--rebuild", "--root", str(self.root)])
+        self.assertEqual(code, 1)
+        self.assertIn(f"could not write {self.root / '_papers' / 'topics' / 'A.md'}", err.getvalue())
         with mock.patch.object(papers, "build_index", side_effect=PermissionError(13, "unrelated")):
             with redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()):
                 with self.assertRaises(PermissionError):

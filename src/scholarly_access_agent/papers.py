@@ -1,11 +1,12 @@
 """Cross-topic paper index: one derived, regenerable view over every topic's evidence records.
 
-Topic folders stay the source of truth; this module only reads them and writes `<root>/_papers/`.
+Topic folders stay the source of truth; this module only reads them and writes inside `<root>/_papers/`.
 """
 from __future__ import annotations
 
 import argparse
 import hashlib
+import itertools
 import json
 import os
 import re
@@ -19,26 +20,30 @@ from typing import Any
 from . import evidence, handoff
 from .papers_ratings import INDEX_DIR, RatingsError, RATINGS_FILE, plan_ratings, rate_work, record_ratings, load_ledger, usage_rating  # noqa: F401
 
-CARRY: tuple[str, ...] = (RATINGS_FILE,)  # files in the old _papers/ copied into the new one
 KINDS = ("doi", "arxiv", "openalex")
 CLIP = 300
-STALE_SECONDS = 3600  # temp/old dirs younger than this may belong to a concurrent run
-RENAME_ATTEMPTS = 14  # directory renames retry on Windows file locks (Dropbox, antivirus, indexer)
-RENAME_DELAY = 0.1  # first backoff in seconds; doubles up to RENAME_DELAY_MAX (about 29 s per rename)
-RENAME_DELAY_MAX = 3.2  # Dropbox can hold a just-written folder for tens of seconds
+PAGE_DIRS = ("works", "topics")  # generated pages; a *.md here that a build did not produce is stale
+STALE_SECONDS = 3600  # leftovers younger than this may belong to a concurrent run
+REPLACE_ATTEMPTS = 14  # each file replace retries on Windows file locks (Dropbox, antivirus, indexer)
+REPLACE_DELAY = 0.1  # first backoff in seconds; doubles up to REPLACE_DELAY_MAX (about 29 s per file)
+REPLACE_DELAY_MAX = 3.2
+_SEQ = itertools.count()  # temp-file suffix, unique within this process
 
 
-def rename_wait_budget(attempts: int = RENAME_ATTEMPTS, delay: float = RENAME_DELAY) -> float:
-    """Total seconds _rename_retry sleeps when every attempt hits a lock."""
+def replace_wait_budget(attempts: int = REPLACE_ATTEMPTS, delay: float = REPLACE_DELAY) -> float:
+    """Total seconds _replace_retry sleeps when every attempt hits a lock."""
     total = 0.0
     for _ in range(attempts - 1):
         total += delay
-        delay = min(delay * 2, RENAME_DELAY_MAX)
+        delay = min(delay * 2, REPLACE_DELAY_MAX)
     return total
 
 
-LOCK_MESSAGE = ("could not swap _papers into place (Windows file lock: Dropbox/antivirus holding the new "
-                f"folder) after retrying each rename for about {rename_wait_budget():.0f} s; rerun in a moment")
+def lock_message(exc: OSError) -> str:
+    """One line for an index write that failed on a lock, naming the file when it is known."""
+    what = getattr(exc, "filename", None) or f"the {INDEX_DIR} index"
+    return (f"could not write {what} (Windows file lock: Dropbox/antivirus/indexer holding it) after retrying "
+            f"for about {replace_wait_budget():.0f} s; rerun in a moment")
 
 
 # ---------------------------------------------------------------- scan
@@ -325,38 +330,46 @@ found by lookup or reuse until the file is fixed. Before reading a candidate pap
 """
 
 
-def _write_markdown(out: Path, index: dict) -> None:
-    (out / "works").mkdir()
-    (out / "topics").mkdir()
+def _render(index: dict) -> dict[str, str]:
+    """Every Markdown output, keyed by its path under _papers/ (posix), in write order."""
+    pages: dict[str, str] = {}
     per_topic: dict[str, list[dict]] = {}
     for work in index["works"]:
-        (out / "works" / f"{work['slug']}.md").write_text(_work_md(work), encoding="utf-8")
+        pages[f"works/{work['slug']}.md"] = _work_md(work)
         for topic in _topics_of(work):
             per_topic.setdefault(topic, []).append(work)
     broken: dict[str, list[dict]] = {}
     for item in index.get("unreadable") or []:
         broken.setdefault(item["topic"], []).append(item)
         per_topic.setdefault(item["topic"], [])
-    for topic, works in per_topic.items():
-        (out / "topics" / f"{topic}.md").write_text(_topic_md(topic, works, broken.get(topic)), encoding="utf-8")
-    (out / "README.md").write_text(README, encoding="utf-8")
+    for topic in sorted(per_topic):
+        pages[f"topics/{topic}.md"] = _topic_md(topic, per_topic[topic], broken.get(topic))
+    pages["README.md"] = README
+    return pages
 
 
-def _stale(root: Path, pattern: str) -> list[tuple[float, Path]]:
-    """Dirs matching pattern whose mtime is older than STALE_SECONDS, newest first; vanished dirs are skipped.
+class IndexLockError(PermissionError):
+    """An index file could not be replaced because of a Windows file lock; `filename` names it when known."""
+
+
+def _stale(folder: Path, pattern: str) -> list[tuple[float, Path]]:
+    """Entries matching pattern whose mtime is older than STALE_SECONDS, newest first; vanished ones are skipped.
     Younger ones may belong to a concurrent run and are left alone."""
+    return [(mtime, path) for mtime, path in _aged(folder, pattern) if time.time() - mtime > STALE_SECONDS]
+
+
+def _aged(folder: Path, pattern: str) -> list[tuple[float, Path]]:
+    """(mtime, path) of every entry matching pattern, newest first; entries that vanish meanwhile are skipped."""
     out = []
     try:
-        found = list(root.glob(pattern))
+        found = list(folder.glob(pattern))
     except OSError:
         return out
     for path in found:
         try:
-            mtime = path.stat().st_mtime
+            out.append((path.stat().st_mtime, path))
         except OSError:
             continue
-        if time.time() - mtime > STALE_SECONDS:
-            out.append((mtime, path))
     return sorted(out, reverse=True)
 
 
@@ -367,111 +380,191 @@ def _is_lock_error(exc: BaseException) -> bool:
     return sys.platform == "win32" and isinstance(exc, OSError) and getattr(exc, "winerror", None) in (5, 32)
 
 
-def _rename_retry(src: Path, dst: Path, attempts: int = RENAME_ATTEMPTS, delay: float = RENAME_DELAY) -> None:
-    """src.rename(dst), retrying lock errors with doubling backoff; anything else, or the last failure, re-raises."""
+def _replace_retry(src: Path, dst: Path, attempts: int = REPLACE_ATTEMPTS, delay: float = REPLACE_DELAY) -> None:
+    """os.replace(src, dst), retrying lock errors with doubling backoff; other errors and the last failure raise."""
     for attempt in range(1, attempts + 1):
         try:
-            src.rename(dst)
+            os.replace(src, dst)
             return
         except OSError as exc:
             if not _is_lock_error(exc) or attempt == attempts:
                 raise
         time.sleep(delay)
-        delay = min(delay * 2, RENAME_DELAY_MAX)
+        delay = min(delay * 2, REPLACE_DELAY_MAX)
 
 
-def _recover(root: Path) -> list[Path]:
-    """Drop stale temp dirs; restore an orphaned old index when _papers is missing. Returns old dirs left."""
-    for _, stale in _stale(root, f"{INDEX_DIR}.tmp-*"):
-        shutil.rmtree(stale, ignore_errors=True)
-    olds = [p for _, p in _stale(root, f"{INDEX_DIR}.old-*")]
-    if olds and not (root / INDEX_DIR).exists():
-        try:
-            _rename_retry(olds[0], root / INDEX_DIR)
-            olds.pop(0)
-        except OSError:
-            pass  # vanished or taken by a concurrent run; carry from it only if it still exists
-    return olds
-
-
-def _fresh_olds(root: Path, stale: list[Path]) -> list[Path]:
-    """Old-index dirs younger than STALE_SECONDS (possibly a concurrent run's), newest first. Reading a carry
-    file from one is harmless; restoring or deleting one is not, so only the stale ones get that."""
-    out = []
+def _unlink_quietly(path: Path) -> None:
     try:
-        found = [p for p in root.glob(f"{INDEX_DIR}.old-*") if p not in stale]
+        path.unlink(missing_ok=True)
     except OSError:
-        return out
-    for path in found:
+        pass
+
+
+def _put(path: Path, data: bytes) -> bool:
+    """Write `data` to `path` unless those exact bytes are already there (then nothing is touched). The bytes go to
+    a temp file in the same directory, which replaces `path` atomically. True if the file was written."""
+    try:
+        if path.read_bytes() == data:
+            return False
+    except OSError:
+        pass  # missing or unreadable: write it
+    tmp = path.with_name(f"{path.name}.tmp-{os.getpid()}-{next(_SEQ)}")
+    try:
+        tmp.write_bytes(data)
+        _replace_retry(tmp, path)
+    except BaseException as exc:
+        _unlink_quietly(tmp)
+        if isinstance(exc, OSError) and _is_lock_error(exc) and not isinstance(exc, IndexLockError):
+            raise IndexLockError(exc.errno, exc.strerror, str(path)) from exc
+        raise
+    return True
+
+
+def _newest_record_mtime(root: Path) -> float:
+    return max((f.stat().st_mtime for t in topic_dirs(root) for f in (t / "evidence").glob("*.json")), default=0.0)
+
+
+def _index_current(path: Path, index: dict, root: Path) -> bool:
+    """True if index.json already holds this index apart from built_on/built_epoch, and no record is newer than
+    its built_epoch (so lookup would not call it stale). Then it is left alone, keeping its older built_epoch."""
+    try:
+        old = json.loads(path.read_text(encoding="utf-8"))
+        epoch = float(old["built_epoch"])
+        content = lambda d: {k: v for k, v in d.items() if k not in ("built_on", "built_epoch")}  # noqa: E731
+        return content(old) == content(json.loads(json.dumps(index))) and _newest_record_mtime(root) <= epoch
+    except (OSError, ValueError, KeyError, TypeError, AttributeError):
+        return False
+
+
+def _remove_stale_pages(final: Path, produced: set[str], warnings: list[str]) -> int:
+    """Delete works/*.md and topics/*.md this build did not produce; a locked one is a warning. Returns how many."""
+    keep = {name.lower() for name in produced}  # Windows names are case-insensitive
+    removed = 0
+    for sub in PAGE_DIRS:
+        for _, page in _aged(final / sub, "*.md"):
+            rel = f"{sub}/{page.name}"
+            if rel.lower() in keep:
+                continue
+            try:
+                page.unlink()
+                removed += 1
+            except FileNotFoundError:
+                pass
+            except OSError as exc:
+                warnings.append(f"could not remove stale {INDEX_DIR}/{rel} ({exc}); it stays until a later build")
+    return removed
+
+
+def _restore_ledger(final: Path, leftovers: list[tuple[float, Path]]) -> bool:
+    """Copy the newest ledger found in a leftover dir into `final`, never over an existing one. True if done."""
+    found = []
+    for _, folder in leftovers:
         try:
-            out.append((path.stat().st_mtime, path))
+            found.append((((folder / RATINGS_FILE).stat().st_mtime), folder / RATINGS_FILE))
         except OSError:
             continue
-    return [p for _, p in sorted(out, reverse=True)]
-
-
-def _carry(name: str, sources: list[Path], tmp: Path, live: Path | None = None) -> None:
-    """Copy `name` from the first source dir that has it; a carry file is never silently dropped.
-
-    A source that vanishes meanwhile (FileNotFoundError) is skipped. Any other OSError (PermissionError on another
-    run's delete-pending _papers.old-*) on the `live` dir aborts, since it holds the current copy; on other sources
-    it is remembered and the next source is tried. If no source delivered the file and one failed, that error is
-    raised rather than swapping without the file."""
-    failure: OSError | None = None
-    for folder in sources:
-        file = folder / name
+    dest = final / RATINGS_FILE
+    for _, source in sorted(found, reverse=True):
         try:
-            if file.is_file():
-                shutil.copy2(file, tmp / name)
-                return
-        except FileNotFoundError:
-            continue
-        except OSError as exc:
-            if folder == live:
+            data = source.read_bytes()
+        except OSError:
+            continue  # locked or vanished: try the next one
+        tmp = final / f"{RATINGS_FILE}.tmp-{os.getpid()}-{next(_SEQ)}"
+        try:
+            tmp.write_bytes(data)
+            try:
+                os.link(tmp, dest)  # atomic and never replaces a ledger that appeared meanwhile
+            except FileExistsError:
                 raise
-            failure = failure or exc
-    if failure is not None:
-        raise failure
+            except OSError:  # no hard links on this filesystem
+                with open(dest, "xb") as fh:
+                    fh.write(data)
+            return True
+        except FileExistsError:
+            return True
+        except OSError:
+            continue
+        finally:
+            _unlink_quietly(tmp)
+    return False
 
 
-def write_index(root: Path, index: dict) -> Path:
-    """Render into a temp dir, then swap it in. Windows cannot rename over a directory, so move the old aside."""
-    root = Path(root)
-    final, tmp = root / INDEX_DIR, root / f"{INDEX_DIR}.tmp-{os.getpid()}"
-    old = root / f"{INDEX_DIR}.old-{os.getpid()}-{time.time_ns()}"
-    leftovers = _recover(root)
+def _migrate_legacy(root: Path) -> None:
+    """One-time, best-effort cleanup after the folder-swap design (before 2026-12-02); never raises.
+
+    Restores the newest `_papers.old-*` older than STALE_SECONDS when `_papers` is missing, copies the newest ledger
+    from any `_papers.old-*` / `_papers.tmp-*` dir when `_papers` has none (reading a concurrent run's dir is
+    harmless), then removes such dirs older than STALE_SECONDS, except one that holds a ledger `_papers` still
+    lacks, and stray `*.tmp-*` files older than STALE_SECONDS inside `_papers/`."""
+    final = root / INDEX_DIR
+    leftovers = sorted(_aged(root, f"{INDEX_DIR}.old-*") + _aged(root, f"{INDEX_DIR}.tmp-*"), reverse=True)
+    stale = {path for _, path in _stale(root, f"{INDEX_DIR}.old-*") + _stale(root, f"{INDEX_DIR}.tmp-*")}
+    if not final.exists():
+        for _, old in leftovers:
+            if old in stale and old.name.startswith(f"{INDEX_DIR}.old-"):
+                try:
+                    old.rename(final)
+                    break
+                except OSError:
+                    continue  # vanished or locked: a later one, or a fresh _papers, will do
     try:
-        tmp.mkdir(parents=True)
-        (tmp / "index.json").write_text(json.dumps(index, ensure_ascii=False, indent=1), encoding="utf-8")
-        _write_markdown(tmp, index)
-        for name in CARRY:
-            _carry(name, [final, *leftovers, *_fresh_olds(root, leftovers)], tmp, live=final)
-        moved = final.exists()
-        if moved:
-            _rename_retry(final, old)
-            try:  # a renamed dir keeps its old mtime (NTFS): refresh it so a concurrent run sees it as live
-                os.utime(old)
-            except OSError:
-                pass
-        try:
-            _rename_retry(tmp, final)
-        except BaseException:
-            if moved:
-                _rename_retry(old, final)
-            raise
-    except BaseException:
-        shutil.rmtree(tmp, ignore_errors=True)
-        raise
-    for dead in [old, *leftovers]:
-        shutil.rmtree(dead, ignore_errors=True)
+        final.mkdir(exist_ok=True)
+        has_ledger = (final / RATINGS_FILE).exists() or _restore_ledger(final, leftovers)
+    except OSError:
+        has_ledger = False
+    for _, folder in leftovers:
+        if folder not in stale or not folder.exists():
+            continue
+        if not has_ledger and (folder / RATINGS_FILE).exists():
+            continue  # the only copy of the ledger: keep it until it is copied in
+        shutil.rmtree(folder, ignore_errors=True)
+    for folder in (final, *(final / sub for sub in PAGE_DIRS)):
+        for _, path in _stale(folder, "*.tmp-*"):
+            if path.is_file():
+                _unlink_quietly(path)
+
+
+def write_index(root: Path, index: dict, stats: dict | None = None) -> Path:
+    """Write `<root>/_papers/` in place, one file at a time; returns its path.
+
+    Everything is rendered in memory first, so a render error writes nothing. Each file whose bytes already match is
+    left untouched (no write, same mtime); any other goes to a temp file in its own directory and replaces the file
+    atomically, retrying Windows lock errors for about 29 s. index.json is written last: it is the commit point that
+    lookup and the staleness check read. Then works/ and topics/ pages this build did not produce are deleted.
+    Nothing else in `_papers/` is read or written; in particular the ratings ledger (`readcube_ratings.json`) is
+    never touched, except that the one-time legacy cleanup copies one in when `_papers/` has none.
+
+    Concurrency: two runs may interleave their Markdown writes. Each file replace is atomic, and index.json is
+    last-writer-wins; a page can briefly come from the other run until the next build. That is accepted.
+
+    A replace that still fails deletes its temp file and raises (IndexLockError for a lock, naming the file); files
+    already replaced stay, and index.json keeps its previous content. `stats`, if given, gets `written`,
+    `unchanged`, `removed` and `warnings` (stale pages that could not be removed)."""
+    root = Path(root)
+    final = root / INDEX_DIR
+    pages = _render(index)
+    data = json.dumps(index, ensure_ascii=False, indent=1).encode("utf-8")
+    _migrate_legacy(root)
+    for sub in PAGE_DIRS:
+        (final / sub).mkdir(parents=True, exist_ok=True)
+    written = unchanged = 0
+    for rel, text in pages.items():
+        if _put(final / rel, text.encode("utf-8")):
+            written += 1
+        else:
+            unchanged += 1
+    if not _index_current(final / "index.json", index, root) and _put(final / "index.json", data):
+        written += 1
+    else:
+        unchanged += 1
+    warnings: list[str] = []
+    removed = _remove_stale_pages(final, set(pages), warnings)
+    if stats is not None:
+        stats.update(written=written, unchanged=unchanged, removed=removed, warnings=warnings)
     return final
 
 
 # ---------------------------------------------------------------- lookup
-
-class IndexLockError(OSError):
-    """Writing the rebuilt index failed on a Windows file lock (lookup --rebuild)."""
-
 
 def _load_index(root: Path, rebuild: bool) -> tuple[dict, bool]:
     path = root / INDEX_DIR / "index.json"
@@ -479,9 +572,7 @@ def _load_index(root: Path, rebuild: bool) -> tuple[dict, bool]:
         try:
             index = json.loads(path.read_text(encoding="utf-8"))
             epoch = float(index["built_epoch"])
-            newest = max((f.stat().st_mtime for t in topic_dirs(root) for f in (t / "evidence").glob("*.json")),
-                         default=0.0)
-            return index, newest > epoch
+            return index, _newest_record_mtime(root) > epoch
         except (OSError, ValueError, KeyError, TypeError):
             pass  # unreadable index: treat as missing
     index = build_index(root)
@@ -489,9 +580,10 @@ def _load_index(root: Path, rebuild: bool) -> tuple[dict, bool]:
         try:
             write_index(root, index)
         except OSError as exc:
-            if _is_lock_error(exc):
-                raise IndexLockError(str(exc)) from exc  # only the index write gets the lock message
-            raise
+            if isinstance(exc, IndexLockError) or not _is_lock_error(exc):
+                raise
+            # only the index write gets the lock message
+            raise IndexLockError(exc.errno, exc.strerror, exc.filename) from exc
         return index, False
     return index, True  # no usable index: answered from a fresh in-memory build, nothing written
 
@@ -664,7 +756,7 @@ def main(argv=None) -> int:
         try:
             result = lookup(root, ids, rebuild=args.rebuild)
         except IndexLockError as exc:
-            print(f"{LOCK_MESSAGE}: {exc}", file=sys.stderr)
+            print(lock_message(exc), file=sys.stderr)
             return 1
         print(json.dumps(result, ensure_ascii=False, indent=1))
     elif args.command == "reuse":
@@ -676,12 +768,13 @@ def main(argv=None) -> int:
         print(json.dumps({"copied": str(target), "source": args.source}, ensure_ascii=False, indent=1))
     elif args.command == "index":
         index = build_index(root)
+        stats: dict = {}
         try:
-            out = write_index(root, index)
+            out = write_index(root, index, stats)
         except OSError as exc:
             if not _is_lock_error(exc):
                 raise
-            print(f"{LOCK_MESSAGE}: {exc}", file=sys.stderr)
+            print(lock_message(exc), file=sys.stderr)
             return 1
         if args.json:
             print(json.dumps(index, ensure_ascii=False, indent=1))
@@ -689,7 +782,11 @@ def main(argv=None) -> int:
             records = sum(len(w["records"]) for w in index["works"])
             bad = len(index.get("unreadable") or [])
             print(f"{len(index['works'])} works, {records} records"
-                  + (f", {bad} unreadable" if bad else "") + f" -> {out}")
+                  + (f", {bad} unreadable" if bad else "") + f" -> {out}"
+                  + f" ({stats['written']} files written, {stats['unchanged']} unchanged"
+                  + (f", {stats['removed']} stale removed" if stats["removed"] else "") + ")")
             for w in index["warnings"]:
                 print(f"warning [{w['code']}]: {w['message']}")
+            for message in stats["warnings"]:
+                print(f"warning [stale_page]: {message}")
     return 0

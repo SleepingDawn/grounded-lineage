@@ -14,7 +14,7 @@ from typing import Any
 from . import combine, evidence, trace
 
 INDEX_DIR = "_papers"
-RATINGS_FILE = "readcube_ratings.json"  # item_id -> {"rating", "date"}; not regenerated, carried across reindex
+RATINGS_FILE = "readcube_ratings.json"  # item_id -> {"rating", "date"}; papers index never reads or writes it
 _REF = re.compile(r"\[([\d,\s]+)\]")
 
 
