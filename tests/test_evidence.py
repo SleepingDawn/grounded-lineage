@@ -211,6 +211,20 @@ class FolderAndCliTests(unittest.TestCase):
             self.assertEqual(code, 0)
             self.assertIn("본문 확인", text)
 
+    def test_labels_origin_column(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            self.make_topic(root, bad=False)
+            data = json.loads((root / "evidence" / "good.json").read_text(encoding="utf-8"))
+            data["reused_from"] = {"topic": "A", "stem": "good", "read_on": "2026-11-20",
+                                   "copied_on": "2026-12-01", "label": "본문 확인", "via": []}
+            (root / "evidence" / "copy.json").write_text(json.dumps(data), encoding="utf-8")
+            rows = {r["file"]: r for r in evidence.labels_folder(root)}
+            self.assertEqual(rows["good.json"]["origin"], "direct")
+            self.assertEqual(rows["copy.json"]["origin"], "reused:A")
+            code, text = self.run_cli("labels", str(root), "--markdown")
+            self.assertIn("reused:A", text)
+
 
 class RenderHookTests(unittest.TestCase):
     def fake_render(self, *args, **kwargs):

@@ -68,6 +68,15 @@ class CitationRenderTests(unittest.TestCase):
         self.assertTrue(lines[3].startswith("| 2 | Thermal conductivity of glass."))
         self.assertNotIn("<!-- references -->", out)
 
+    def test_references_table_marks_reuse(self):
+        reused = rec(reused_from={"topic": "A", "stem": "x", "read_on": "2026-11-20", "copied_on": "2026-12-01",
+                                  "label": "본문 확인", "via": []})
+        records = {"larkin2014": reused, "kim2025": RECORDS["kim2025"]}
+        out, _ = cite("x [@larkin2014] y [@kim2025].\n\n<!-- references -->\n", records)
+        lines = [ln for ln in out.splitlines() if ln.startswith("| 1 ") or ln.startswith("| 2 ")]
+        self.assertTrue(lines[0].endswith("| 본문 확인 (§IV.A p.9) · 재사용(A) |"))
+        self.assertNotIn("재사용", lines[1])
+
     def test_unknown_key_is_kept_and_warned(self):
         out, warnings = cite("x [@nobody2020] and [@larkin2014#nope].\n")
         self.assertIn("[\\@nobody2020?]", out)

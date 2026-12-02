@@ -541,6 +541,32 @@ class PageAndReportTests(unittest.TestCase):
         self.assertIn("초록만 확인", html)
         self.assertIn("단계별 흐름", html)
 
+    def test_slim_record_reuse_fields(self):
+        base = {"title": "T", "version": "publisher PDF", "access": "fulltext_pdf", "read_via": "read_pdf",
+                "venue_type": "journal",
+                "criteria": [{"criterion": "old", "judgment": "met", "inherited": True,
+                              "evidence": [{"pdf_page": 3, "read_mode": "pages", "copied": True}]},
+                             {"criterion": "new", "judgment": "met", "reused": True, "evidence": []},
+                             {"criterion": "fresh", "judgment": "met",
+                              "evidence": [{"pdf_page": 4, "read_mode": "pages"}]}]}
+        plain = page.slim_record(json.loads(json.dumps(base)), "p")
+        self.assertIsNone(plain["reuse"])
+        self.assertEqual([c["k"] for c in plain["crit"]], ["inherited", "reused", ""])
+        reused = dict(base, reused_from={"topic": "A", "stem": "p", "read_on": "2026-11-20",
+                                         "copied_on": "2026-12-01", "label": "본문 확인", "via": []})
+        out = page.slim_record(reused, "p")
+        self.assertEqual(out["reuse"], {"topic": "A", "read_on": "2026-11-20"})
+        self.assertEqual(out["crit"][0]["k"], "inherited")
+        self.assertIs(out["crit"][0]["at"][0]["cp"], True)
+        self.assertIs(out["crit"][2]["at"][0]["cp"], False)
+
+    def test_page_js_reuse_copy(self):
+        with quiet():
+            page.main([str(self.root)])
+        html = (self.root / "test_lineage.html").read_text(encoding="utf-8")
+        self.assertIn("앞선 조사 기록 재사용", html)
+        self.assertIn("앞선 조사의 판단", html)
+
     def test_report_figure_points_the_html_report_at_the_clickable_page(self):
         from PIL import Image as PILImage
 

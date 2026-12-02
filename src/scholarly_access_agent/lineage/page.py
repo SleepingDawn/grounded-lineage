@@ -358,10 +358,14 @@ def slim_record(rec, stem):
     for c in rec.get("criteria") or []:
         if not isinstance(c, dict):
             continue
-        at = [{"loc": format_locator(e), "m": _text(e.get("read_mode"))}
+        at = [{"loc": format_locator(e), "m": _text(e.get("read_mode")), "cp": e.get("copied") is True}
               for e in c.get("evidence") or [] if isinstance(e, dict)]
-        crit.append({"c": _text(c.get("criterion"), 120), "j": _text(c.get("judgment"), 900),
+        kind = "inherited" if c.get("inherited") is True else "reused" if c.get("reused") is True else ""
+        crit.append({"c": _text(c.get("criterion"), 120), "j": _text(c.get("judgment"), 900), "k": kind,
                      "at": [a for a in at if a["loc"] or a["m"]]})
+    src = rec.get("reused_from")
+    reuse = ({"topic": _text(src.get("topic"), 120), "read_on": _text(src.get("read_on"), 40)}
+             if isinstance(src, dict) else None)
     res = []
     for r in rec.get("results") or []:
         if not isinstance(r, dict):
@@ -375,7 +379,7 @@ def slim_record(rec, stem):
             "venue": _text(rec.get("venue"), 200), "version": _text(rec.get("version"), 160),
             "access": _text(rec.get("access")), "read_via": _text(rec.get("read_via")),
             "venue_type": _text(rec.get("venue_type")), "label": lab["label"], "at": lab["locator"],
-            "basis": lab["basis"], "crit": crit, "res": res}
+            "basis": lab["basis"], "reuse": reuse, "crit": crit, "res": res}
 
 
 def evidence_path(work, stem):

@@ -279,6 +279,9 @@ def references_table(order: dict[str, int], records: dict[str, dict]) -> str:
             parts.append(f"[doi:{_cell(doi)}](https://doi.org/{doi})")
         label = ev.derive_label(record)
         basis = label["label"] + (f" ({label['locator']})" if label["locator"] else "")
+        source = record.get("reused_from")
+        if isinstance(source, dict) and source.get("topic"):
+            basis += f" · 재사용({source['topic']})"
         rows.append(f"| {number} | {'. '.join(parts)} | {_cell(record.get('version') or '-')} | {_cell(basis)} |")
     if len(rows) == 2:
         rows.append("| - | (인용된 문헌 없음) | - | - |")

@@ -510,6 +510,11 @@ def lint_folder(path: str | Path) -> dict[str, Any]:
     }
 
 
+def _origin(data: dict) -> str:
+    source = data.get("reused_from")
+    return f"reused:{source['topic']}" if isinstance(source, dict) and source.get("topic") else "direct"
+
+
 def labels_folder(path: str | Path) -> list[dict[str, Any]]:
     topic, evidence, _ = resolve_folders(path)
     rows = []
@@ -517,10 +522,12 @@ def labels_folder(path: str | Path) -> list[dict[str, Any]]:
         data, problem = _load(file)
         if problem or not isinstance(data, dict):
             rows.append({"file": file.name, "title": "", "label": LABEL_NONE, "locator": "",
-                         "basis": "unreadable record", "venue_type": None, "version": None})
+                         "basis": "unreadable record", "venue_type": None, "version": None,
+                         "origin": "direct"})
             continue
         rows.append({"file": file.name, "title": _short(data.get("title"), 50), **derive_label(data),
-                     "venue_type": data.get("venue_type"), "version": _short(data.get("version"), 40)})
+                     "venue_type": data.get("venue_type"), "version": _short(data.get("version"), 40),
+                     "origin": _origin(data)})
     return rows
 
 
@@ -769,14 +776,15 @@ def main(argv=None) -> int:
     if a.json:
         print(json.dumps(rows, ensure_ascii=False, indent=1))
     elif a.markdown:
-        print("| 파일 | 제목 | 확인 수준 | 위치 | venue_type | version |")
-        print("|---|---|---|---|---|---|")
+        print("| 파일 | 제목 | 확인 수준 | 위치 | venue_type | version | origin |")
+        print("|---|---|---|---|---|---|---|")
         for r in rows:
-            print("| " + " | ".join(_cell(r[k]) for k in ("file", "title", "label", "locator", "venue_type", "version"))
+            print("| " + " | ".join(_cell(r[k]) for k in ("file", "title", "label", "locator", "venue_type", "version", "origin"))
                   + " |")
     else:
-        print(_table(["file", "title", "label", "locator", "venue_type", "version"],
-                     ([r["file"], r["title"], r["label"], r["locator"], r["venue_type"] or "-", r["version"]]
+        print(_table(["file", "title", "label", "locator", "venue_type", "version", "origin"],
+                     ([r["file"], r["title"], r["label"], r["locator"], r["venue_type"] or "-", r["version"],
+                       r["origin"]]
                       for r in rows)))
     return 0
 

@@ -111,7 +111,9 @@
     const venue = (r && r.venue) || d.venue; if (venue) pb.append(el('p', 'pm', venue));
     const dl = el('dl', 'pl');
     const lv = el('span', 'lvl'); lv.append(badge(d.lab), el('span', '', d.lab + (r && r.at ? ' · ' + r.at : '')));
+    if (r && r.reuse) lv.classList.add('reused');
     row(dl, '근거 수준', lv);
+    if (r && r.reuse) row(dl, '앞선 조사 기록 재사용', r.reuse.topic + ' · ' + r.reuse.read_on);
     row(dl, '읽은 판', (r && r.version) || (KIND[d.kind] && d.kind !== 'unknown' ? KIND[d.kind] : ''));
     if (r){ row(dl, '접근', [r.access, r.read_via].filter(Boolean).join(' · ')); row(dl, '발표 형태', r.venue_type); }
     if (d.cites != null) row(dl, '인용', d.cites.toLocaleString());
@@ -122,11 +124,13 @@
     if (bs.childNodes.length) pb.append(bs);
     if (d.note) pb.append(el('p', 'pn', d.note));
     if (r && r.crit && r.crit.length){ pb.append(el('h4', '', '기준별 판단'));
-      const ul = el('ul', 'crit');
+      const ul = el('ul', 'crit'), old = el('ul', 'crit');
       r.crit.forEach(c => { const li = el('li'); li.append(el('b', '', c.c), el('span', '', c.j));
-        const loc = c.at.map(a => [a.loc, a.m].filter(Boolean).join(' · ')).filter(Boolean).join('; ');
-        if (loc) li.append(el('div', 'loc', loc)); ul.append(li); });
-      pb.append(ul); }
+        const loc = c.at.map(a => [a.loc, a.m].filter(Boolean).join(' · ') + (a.cp ? ' · 재사용' : ''))
+          .filter(Boolean).join('; ');
+        if (loc) li.append(el('div', 'loc', loc)); (c.k === 'inherited' ? old : ul).append(li); });
+      if (ul.childNodes.length) pb.append(ul);
+      if (old.childNodes.length){ const dt = el('details', 'inh'); dt.append(el('summary', '', '앞선 조사의 판단'), old); pb.append(dt); } }
     if (r && r.res && r.res.length){ pb.append(el('h4', '', '수치 결과'));
       const t = el('table', 'res'), th = el('tr'); ['양', '값', '위치'].forEach(h => th.append(el('th', '', h)));
       const thead = el('thead'); thead.append(th); t.append(thead); const tb = el('tbody');
