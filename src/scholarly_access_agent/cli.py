@@ -282,6 +282,11 @@ def build_parser() -> argparse.ArgumentParser:
         add_help=False,
     )
     subcommands.add_parser(
+        "papers",
+        help="Cross-topic paper index over every topic's evidence records (index).",
+        add_help=False,
+    )
+    subcommands.add_parser(
         "report",
         help="Trace a report's citation keys and numbers back to evidence records (trace).",
         add_help=False,
@@ -532,6 +537,10 @@ def main(argv: Sequence[str] | None = None) -> int:
         from scholarly_access_agent.evidence import main as evidence_main
 
         return evidence_main(argv[1:])
+    if argv[:1] == ["papers"]:
+        from scholarly_access_agent.papers import main as papers_main
+
+        return papers_main(argv[1:])
     if argv[:1] == ["report"]:
         from scholarly_access_agent.trace import main as trace_main
 
