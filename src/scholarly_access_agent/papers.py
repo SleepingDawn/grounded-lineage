@@ -23,6 +23,11 @@ CARRY: tuple[str, ...] = (RATINGS_FILE,)  # files in the old _papers/ copied int
 KINDS = ("doi", "arxiv", "openalex")
 CLIP = 300
 STALE_SECONDS = 3600  # temp/old dirs younger than this may belong to a concurrent run
+RENAME_ATTEMPTS = 10  # directory renames retry on Windows file locks (Dropbox, antivirus, indexer)
+RENAME_DELAY = 0.1  # first backoff in seconds; doubles up to RENAME_DELAY_MAX (about 4 s in all)
+RENAME_DELAY_MAX = 0.6
+LOCK_MESSAGE = ("could not swap _papers into place (Windows file lock: Dropbox/antivirus holding the new "
+                "folder); rerun in a moment")
 
 
 # ---------------------------------------------------------------- scan
@@ -314,6 +319,26 @@ def _stale(root: Path, pattern: str) -> list[tuple[float, Path]]:
     return sorted(out, reverse=True)
 
 
+def _is_lock_error(exc: BaseException) -> bool:
+    """A transient Windows lock: PermissionError, or OSError with winerror 5 (access denied) / 32 (sharing violation)."""
+    if isinstance(exc, PermissionError):
+        return True
+    return sys.platform == "win32" and isinstance(exc, OSError) and getattr(exc, "winerror", None) in (5, 32)
+
+
+def _rename_retry(src: Path, dst: Path, attempts: int = RENAME_ATTEMPTS, delay: float = RENAME_DELAY) -> None:
+    """src.rename(dst), retrying lock errors with doubling backoff; anything else, or the last failure, re-raises."""
+    for attempt in range(1, attempts + 1):
+        try:
+            src.rename(dst)
+            return
+        except OSError as exc:
+            if not _is_lock_error(exc) or attempt == attempts:
+                raise
+        time.sleep(delay)
+        delay = min(delay * 2, RENAME_DELAY_MAX)
+
+
 def _recover(root: Path) -> list[Path]:
     """Drop stale temp dirs; restore an orphaned old index when _papers is missing. Returns old dirs left."""
     for _, stale in _stale(root, f"{INDEX_DIR}.tmp-*"):
@@ -321,7 +346,7 @@ def _recover(root: Path) -> list[Path]:
     olds = [p for _, p in _stale(root, f"{INDEX_DIR}.old-*")]
     if olds and not (root / INDEX_DIR).exists():
         try:
-            olds[0].rename(root / INDEX_DIR)
+            _rename_retry(olds[0], root / INDEX_DIR)
             olds.pop(0)
         except OSError:
             pass  # vanished or taken by a concurrent run; carry from it only if it still exists
@@ -344,12 +369,12 @@ def write_index(root: Path, index: dict) -> Path:
                 shutil.copy2(source, tmp / name)
         moved = final.exists()
         if moved:
-            final.rename(old)
+            _rename_retry(final, old)
         try:
-            tmp.rename(final)
+            _rename_retry(tmp, final)
         except BaseException:
             if moved:
-                old.rename(final)
+                _rename_retry(old, final)
             raise
     except BaseException:
         shutil.rmtree(tmp, ignore_errors=True)
@@ -544,7 +569,14 @@ def main(argv=None) -> int:
         if not ids:
             print("give at least one id or --file", file=sys.stderr)
             return 2
-        print(json.dumps(lookup(root, ids, rebuild=args.rebuild), ensure_ascii=False, indent=1))
+        try:
+            result = lookup(root, ids, rebuild=args.rebuild)
+        except OSError as exc:
+            if not _is_lock_error(exc):
+                raise
+            print(f"{LOCK_MESSAGE}: {exc}", file=sys.stderr)
+            return 1
+        print(json.dumps(result, ensure_ascii=False, indent=1))
     elif args.command == "reuse":
         try:
             target = reuse(root, args.source, Path(args.into), stem=args.stem)
@@ -554,7 +586,13 @@ def main(argv=None) -> int:
         print(json.dumps({"copied": str(target), "source": args.source}, ensure_ascii=False, indent=1))
     elif args.command == "index":
         index = build_index(root)
-        out = write_index(root, index)
+        try:
+            out = write_index(root, index)
+        except OSError as exc:
+            if not _is_lock_error(exc):
+                raise
+            print(f"{LOCK_MESSAGE}: {exc}", file=sys.stderr)
+            return 1
         if args.json:
             print(json.dumps(index, ensure_ascii=False, indent=1))
         else:

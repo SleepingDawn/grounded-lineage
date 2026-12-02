@@ -187,6 +187,68 @@ class PapersIndexTest(unittest.TestCase):
             self.assertEqual((out / "index.json").read_text(encoding="utf-8"), before)
             self.assertEqual([p.name for p in self.root.iterdir() if p.name.startswith("_papers")], ["_papers"])
 
+    def _flaky_tmp_rename(self, error, fails):
+        """Path.rename that raises `error` for the _papers.tmp-* dir (all times if fails is None)."""
+        orig = Path.rename
+        calls = {"n": 0}
+
+        def fake(path, target):
+            if path.name.startswith("_papers.tmp"):
+                calls["n"] += 1
+                if fails is None or calls["n"] <= fails:
+                    raise error
+            return orig(path, target)
+
+        return fake, calls
+
+    def test_swap_rename_retries_on_permission_error(self):
+        self.put("A", "x", record(doi="10.1234/x"))
+        fake, calls = self._flaky_tmp_rename(PermissionError(13, "Access denied"), fails=2)
+        with mock.patch.object(Path, "rename", fake), mock.patch.object(papers.time, "sleep") as sleep:
+            out = papers.write_index(self.root, papers.build_index(self.root))
+        self.assertEqual(calls["n"], 3)
+        self.assertEqual(sleep.call_count, 2)
+        self.assertEqual(len(json.loads((out / "index.json").read_text(encoding="utf-8"))["works"]), 1)
+        self.assertEqual([p.name for p in self.root.iterdir() if p.name.startswith("_papers")], ["_papers"])
+
+    def test_persistent_lock_raises_keeps_old_index_and_leaves_no_tmp(self):
+        self.put("A", "x", record(doi="10.1234/x"))
+        out = papers.write_index(self.root, papers.build_index(self.root))
+        before = (out / "index.json").read_text(encoding="utf-8")
+        self.put("A", "y", record(doi="10.1234/y"))
+        fake, calls = self._flaky_tmp_rename(PermissionError(13, "Access denied"), fails=None)
+        with mock.patch.object(Path, "rename", fake), mock.patch.object(papers.time, "sleep") as sleep:
+            with self.assertRaises(PermissionError):
+                papers.write_index(self.root, papers.build_index(self.root))
+        self.assertEqual(calls["n"], papers.RENAME_ATTEMPTS)
+        self.assertEqual(sleep.call_count, papers.RENAME_ATTEMPTS - 1)
+        self.assertEqual((out / "index.json").read_text(encoding="utf-8"), before)
+        self.assertEqual([p.name for p in self.root.iterdir() if p.name.startswith("_papers")], ["_papers"])
+
+    def test_non_permission_os_error_is_not_retried(self):
+        self.put("A", "x", record(doi="10.1234/x"))
+        fake, calls = self._flaky_tmp_rename(FileNotFoundError(2, "gone"), fails=None)
+        with mock.patch.object(Path, "rename", fake), mock.patch.object(papers.time, "sleep") as sleep:
+            with self.assertRaises(FileNotFoundError):
+                papers.write_index(self.root, papers.build_index(self.root))
+        self.assertEqual(calls["n"], 1)
+        sleep.assert_not_called()
+
+    def test_cli_index_reports_persistent_lock_without_traceback(self):
+        self.put("A", "x", record(doi="10.1234/x"))
+        from scholarly_access_agent.cli import main as cli_main
+        import io
+        from contextlib import redirect_stderr, redirect_stdout
+        fake, _ = self._flaky_tmp_rename(PermissionError(13, "Access denied"), fails=None)
+        out, err = io.StringIO(), io.StringIO()
+        with mock.patch.object(Path, "rename", fake), mock.patch.object(papers.time, "sleep"):
+            with redirect_stdout(out), redirect_stderr(err):
+                code = cli_main(["papers", "index", "--root", str(self.root)])
+        self.assertNotEqual(code, 0)
+        self.assertIn("could not swap _papers into place", err.getvalue())
+        self.assertNotIn("Traceback", err.getvalue())
+        self.assertEqual([p.name for p in self.root.iterdir() if p.name.startswith("_papers")], [])
+
     def test_orphaned_old_index_is_restored_not_deleted(self):
         self.put("A", "x", record(doi="10.1234/x"))
         orphan = self.root / "_papers.old-1-2"
