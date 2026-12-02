@@ -38,18 +38,19 @@
   function el(tag, cls, text){ const x = document.createElement(tag); if (cls) x.className = cls;
     if (text != null && text !== '') x.textContent = text; return x; }
   const NS = 'http://www.w3.org/2000/svg';
-  function badge(label){ const kind = CFG.badge[label]; const s = document.createElementNS(NS, 'svg');
+  function badge(label, reused){ const kind = CFG.badge[label]; const s = document.createElementNS(NS, 'svg');
     s.setAttribute('width', '12'); s.setAttribute('height', '12'); s.setAttribute('aria-hidden', 'true');
     if (!kind) return s;
     const c = document.createElementNS(NS, 'circle'); c.setAttribute('cx', '6'); c.setAttribute('cy', '6'); c.setAttribute('r', '4.5');
-    c.setAttribute('class', 'bdg ' + kind); s.appendChild(c);
+    c.setAttribute('class', 'bdg ' + kind + (reused ? ' reused' : '')); s.appendChild(c);
     if (kind === 'half'){ const p = document.createElementNS(NS, 'path'); p.setAttribute('d', 'M6,1.5 A4.5,4.5 0 0 0 6,10.5 Z');
       p.setAttribute('class', 'bdg-h'); s.appendChild(p); }
     s.style.overflow = 'visible'; return s; }
   // badge glyphs reuse the SVG classes: give the inline icons the same look
   const st = document.createElement('style');
   st.textContent = '.lvl .bdg,.lanelist .bdg{fill:var(--surface);stroke:var(--fg);stroke-width:1.2}.lvl .bdg.full,.lanelist .bdg.full{fill:var(--fg)}'
-    + '.lvl .bdg.dash,.lanelist .bdg.dash{stroke-dasharray:1.8 1.4}.lvl .bdg-h,.lanelist .bdg-h{fill:var(--fg)}';
+    + '.lvl .bdg.dash,.lanelist .bdg.dash{stroke-dasharray:1.8 1.4}.lvl .bdg-h,.lanelist .bdg-h{fill:var(--fg)}'
+    + '.lvl .bdg.reused,.lanelist .bdg.reused{fill:var(--surface);stroke-width:1.8}';
   document.head.appendChild(st);
   function laneName(i){ return (CFG.qn[i] ? 'Q' + CFG.qn[i] + '. ' : '') + LANES[i]; }
 
@@ -110,8 +111,7 @@
     pb.append(el('p', 'pm', [by, by && String(by).indexOf(String(yr)) >= 0 ? '' : yr].filter(Boolean).join(' · ')));
     const venue = (r && r.venue) || d.venue; if (venue) pb.append(el('p', 'pm', venue));
     const dl = el('dl', 'pl');
-    const lv = el('span', 'lvl'); lv.append(badge(d.lab), el('span', '', d.lab + (r && r.at ? ' · ' + r.at : '')));
-    if (r && r.reuse) lv.classList.add('reused');
+    const lv = el('span', 'lvl'); lv.append(badge(d.lab, !!(r && r.reuse)), el('span', '', d.lab + (r && r.at ? ' · ' + r.at : '')));
     row(dl, '근거 수준', lv);
     if (r && r.reuse) row(dl, '앞선 조사 기록 재사용', r.reuse.topic + ' · ' + r.reuse.read_on);
     row(dl, '읽은 판', (r && r.version) || (KIND[d.kind] && d.kind !== 'unknown' ? KIND[d.kind] : ''));
@@ -125,7 +125,7 @@
     if (d.note) pb.append(el('p', 'pn', d.note));
     if (r && r.crit && r.crit.length){ pb.append(el('h4', '', '기준별 판단'));
       const ul = el('ul', 'crit'), old = el('ul', 'crit');
-      r.crit.forEach(c => { const li = el('li'); li.append(el('b', '', c.c), el('span', '', c.j));
+      r.crit.forEach(c => { const li = el('li'); li.append(el('b', '', c.c + (c.k === 'reused' ? ' · 재사용' : '')), el('span', '', c.j));
         const loc = c.at.map(a => [a.loc, a.m].filter(Boolean).join(' · ') + (a.cp ? ' · 재사용' : ''))
           .filter(Boolean).join('; ');
         if (loc) li.append(el('div', 'loc', loc)); (c.k === 'inherited' ? old : ul).append(li); });

@@ -560,6 +560,20 @@ class PageAndReportTests(unittest.TestCase):
         self.assertIs(out["crit"][0]["at"][0]["cp"], True)
         self.assertIs(out["crit"][2]["at"][0]["cp"], False)
 
+    def test_reused_node_marked_on_map_and_in_panel_js(self):
+        L = json.loads(json.dumps(LINEAGE))
+        ev = {"s": page.slim_record({"title": "T", "criteria": [], "reused_from": {"topic": "A", "read_on": "2026-11-20"},
+                                     "access": "fulltext_pdf", "read_via": "read_pdf", "venue_type": "journal"}, "s")}
+        links = page.Links({}, {})
+        marked = page.svg(L, links, ev)
+        self.assertEqual(marked.count('data-reused="1"'), 1)
+        self.assertIn(" reused", marked)
+        self.assertNotIn("data-reused", page.svg(L, links, {}))
+        self.assertTrue(page.node_data(L, links, ev)["s"].get("reuse"))
+        self.assertNotIn("reuse", page.node_data(L, links, {})["s"])
+        js = (Path(page.__file__).parent / "assets" / "page.js").read_text(encoding="utf-8")
+        self.assertIn("c.k === 'reused'", js)
+
     def test_page_js_reuse_copy(self):
         with quiet():
             page.main([str(self.root)])

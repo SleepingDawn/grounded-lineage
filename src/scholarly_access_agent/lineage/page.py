@@ -430,14 +430,15 @@ def node_labels(L, ev=None):
     return out
 
 
-def badge_svg(kind, cx, cy, r=4.5):
+def badge_svg(kind, cx, cy, r=4.5, reused=False):
     """Evidence badge: filled dot (본문), half dot (발췌), dashed ring (인용 맥락), hollow ring (초록)."""
     if not kind:
         return ""
+    rc = " reused" if reused else ""
     if kind == "half":
-        return (f'<circle cx="{cx}" cy="{cy}" r="{r}" class="bdg"/>'
+        return (f'<circle cx="{cx}" cy="{cy}" r="{r}" class="bdg{rc}"/>'
                 f'<path d="M{cx},{cy - r} A{r},{r} 0 0 0 {cx},{cy + r} Z" class="bdg-h"/>')
-    return f'<circle cx="{cx}" cy="{cy}" r="{r}" class="bdg {kind}"/>'
+    return f'<circle cx="{cx}" cy="{cy}" r="{r}" class="bdg {kind}{rc}"/>'
 
 
 def label_counts(labels):
@@ -830,8 +831,11 @@ def svg(L, links, ev=None, footer=True):
             if n.get("design") in DESIGN_KO:
                 marks += (f'<rect x="{x - 5}" y="{y - 6}" width="13" height="12" rx="3" class="dtag" style="stroke:{col}"/>'
                           f'<text x="{x + 1.5}" y="{y}" class="dt">{DESIGN_TAG[n["design"]]}</text>')
-            marks += badge_svg(BADGE.get(lab), x + BOX_W, y)
+            reused = bool(ev and (ev.get(n["id"]) or {}).get("reuse"))
+            marks += badge_svg(BADGE.get(lab), x + BOX_W, y, reused=reused)
         dz = f' data-design="{escape(n["design"])}"' if n.get("design") in DESIGN_KO else ""
+        if not is_event(n) and ev and (ev.get(n["id"]) or {}).get("reuse"):
+            dz += ' data-reused="1"'
         attrs = f'class="{cls}" data-id="{escape(n["id"])}" data-lane="{lane}"{dz} aria-label="{escape(label)}"'
         o.append(f'<g tabindex="0" {attrs} role="button">{inner}{marks}</g>')
     o.append('<g class="yrs">' + "".join(years) + "</g>")
@@ -868,6 +872,8 @@ def node_data(L, links, ev=None):
             d["nolink"] = True
         if n["id"] in ev:
             d["rec"] = ev[n["id"]]
+            if d["rec"].get("reuse"):
+                d["reuse"] = True
         out[n["id"]] = d
     return out
 
