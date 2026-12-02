@@ -298,7 +298,7 @@ class PapersIndexTest(unittest.TestCase):
                 code = cli_main(["papers", "index", "--root", str(self.root)])
         self.assertNotEqual(code, 0)
         self.assertIn("could not swap _papers into place", err.getvalue())
-        self.assertIn(f"after about {papers.rename_wait_budget():.0f} s of retries", err.getvalue())
+        self.assertIn(f"after retrying each rename for about {papers.rename_wait_budget():.0f} s", err.getvalue())
         self.assertNotIn("Traceback", err.getvalue())
         self.assertEqual([p.name for p in self.root.iterdir() if p.name.startswith("_papers")], [])
 
@@ -385,22 +385,67 @@ class PapersIndexTest(unittest.TestCase):
         self.assertTrue((out / "keep.json").is_file())
         self.assertTrue(fresh.exists())
 
-    def test_carry_source_that_raises_permission_error_is_skipped(self):
-        stuck = self.root / "_papers.old-1-2"  # another run's old dir, delete-pending on Windows
-        stuck.mkdir()
-        (stuck / "keep.json").write_text('{"from": "stuck"}', encoding="utf-8")
-        self.put("A", "x", record(doi="10.1234/x"))
+    def _deny_copies_from(self, *folders):
         orig = papers.shutil.copy2
 
         def copy2(src, dst, *a, **k):
-            if Path(src).parent == stuck:
+            if Path(src).parent in folders:
                 raise PermissionError(13, "Access denied")
             return orig(src, dst, *a, **k)
 
-        with mock.patch.object(papers, "CARRY", ("keep.json",)), mock.patch.object(papers.shutil, "copy2", copy2):
-            out = papers.write_index(self.root, papers.build_index(self.root))  # must not raise
-        self.assertFalse((out / "keep.json").exists())  # nothing else to carry from
-        self.assertEqual(len(json.loads((out / "index.json").read_text(encoding="utf-8"))["works"]), 1)
+        return mock.patch.object(papers.shutil, "copy2", copy2)
+
+    def test_locked_live_ledger_aborts_the_swap_and_keeps_the_old_index(self):
+        self.put("A", "x", record(doi="10.1234/x"))
+        with mock.patch.object(papers, "CARRY", ("keep.json",)):
+            out = papers.write_index(self.root, papers.build_index(self.root))
+            (out / "keep.json").write_text('{"ledger": 1}', encoding="utf-8")
+            before = (out / "index.json").read_text(encoding="utf-8")
+            self.put("A", "y", record(doi="10.1234/y"))
+            with self._deny_copies_from(out), self.assertRaises(PermissionError):
+                papers.write_index(self.root, papers.build_index(self.root))
+        self.assertEqual((out / "keep.json").read_text(encoding="utf-8"), '{"ledger": 1}')
+        self.assertEqual((out / "index.json").read_text(encoding="utf-8"), before)
+        self.assertEqual([p.name for p in self.root.iterdir() if p.name.startswith("_papers")], ["_papers"])
+
+    def test_cli_index_reports_a_locked_live_ledger_as_a_lock_error(self):
+        from scholarly_access_agent.cli import main as cli_main
+        import io
+        from contextlib import redirect_stderr, redirect_stdout
+        self.put("A", "x", record(doi="10.1234/x"))
+        with mock.patch.object(papers, "CARRY", ("keep.json",)):
+            out = papers.write_index(self.root, papers.build_index(self.root))
+            (out / "keep.json").write_text("{}", encoding="utf-8")
+            err = io.StringIO()
+            with self._deny_copies_from(out), redirect_stdout(io.StringIO()), redirect_stderr(err):
+                code = cli_main(["papers", "index", "--root", str(self.root)])
+        self.assertNotEqual(code, 0)
+        self.assertIn("could not swap _papers into place", err.getvalue())
+        self.assertTrue((out / "keep.json").is_file())
+
+    def test_locked_fresh_old_dir_falls_through_to_a_later_source(self):
+        self.put("A", "x", record(doi="10.1234/x"))
+        stuck, good = self.root / "_papers.old-1-2", self.root / "_papers.old-3-4"
+        for folder, tag in ((stuck, "stuck"), (good, "good")):
+            folder.mkdir()
+            (folder / "keep.json").write_text(tag, encoding="utf-8")
+        now = time.time()
+        os.utime(stuck, (now, now))  # newest first: the locked one is tried before the good one
+        os.utime(good, (now - 60, now - 60))
+        with mock.patch.object(papers, "CARRY", ("keep.json",)), self._deny_copies_from(stuck):
+            out = papers.write_index(self.root, papers.build_index(self.root))
+        self.assertEqual((out / "keep.json").read_text(encoding="utf-8"), "good")
+
+    def test_ledger_only_in_a_locked_non_live_source_aborts_instead_of_being_dropped(self):
+        stuck = self.root / "_papers.old-1-2"
+        stuck.mkdir()
+        (stuck / "keep.json").write_text('{"from": "stuck"}', encoding="utf-8")
+        self.put("A", "x", record(doi="10.1234/x"))
+        with mock.patch.object(papers, "CARRY", ("keep.json",)), self._deny_copies_from(stuck):
+            with self.assertRaises(PermissionError):
+                papers.write_index(self.root, papers.build_index(self.root))
+        self.assertTrue((stuck / "keep.json").is_file())
+        self.assertEqual([p.name for p in self.root.iterdir() if p.name.startswith("_papers.tmp")], [])
 
     def test_carry_falls_through_to_the_next_source_after_a_permission_error(self):
         first, second = self.root / "first", self.root / "second"

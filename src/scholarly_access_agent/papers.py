@@ -24,7 +24,7 @@ KINDS = ("doi", "arxiv", "openalex")
 CLIP = 300
 STALE_SECONDS = 3600  # temp/old dirs younger than this may belong to a concurrent run
 RENAME_ATTEMPTS = 14  # directory renames retry on Windows file locks (Dropbox, antivirus, indexer)
-RENAME_DELAY = 0.1  # first backoff in seconds; doubles up to RENAME_DELAY_MAX (about 29 s in all)
+RENAME_DELAY = 0.1  # first backoff in seconds; doubles up to RENAME_DELAY_MAX (about 29 s per rename)
 RENAME_DELAY_MAX = 3.2  # Dropbox can hold a just-written folder for tens of seconds
 
 
@@ -38,7 +38,7 @@ def rename_wait_budget(attempts: int = RENAME_ATTEMPTS, delay: float = RENAME_DE
 
 
 LOCK_MESSAGE = ("could not swap _papers into place (Windows file lock: Dropbox/antivirus holding the new "
-                f"folder) after about {rename_wait_budget():.0f} s of retries; rerun in a moment")
+                f"folder) after retrying each rename for about {rename_wait_budget():.0f} s; rerun in a moment")
 
 
 # ---------------------------------------------------------------- scan
@@ -410,17 +410,28 @@ def _fresh_olds(root: Path, stale: list[Path]) -> list[Path]:
     return [p for _, p in sorted(out, reverse=True)]
 
 
-def _carry(name: str, sources: list[Path], tmp: Path) -> None:
-    """Copy `name` from the first source dir that has it. A source that vanishes or is locked meanwhile (another
-    run deleting its _papers.old-*: FileNotFoundError, or PermissionError while delete-pending) is skipped."""
+def _carry(name: str, sources: list[Path], tmp: Path, live: Path | None = None) -> None:
+    """Copy `name` from the first source dir that has it; a carry file is never silently dropped.
+
+    A source that vanishes meanwhile (FileNotFoundError) is skipped. Any other OSError (PermissionError on another
+    run's delete-pending _papers.old-*) on the `live` dir aborts, since it holds the current copy; on other sources
+    it is remembered and the next source is tried. If no source delivered the file and one failed, that error is
+    raised rather than swapping without the file."""
+    failure: OSError | None = None
     for folder in sources:
         file = folder / name
         try:
             if file.is_file():
                 shutil.copy2(file, tmp / name)
                 return
-        except OSError:
+        except FileNotFoundError:
             continue
+        except OSError as exc:
+            if folder == live:
+                raise
+            failure = failure or exc
+    if failure is not None:
+        raise failure
 
 
 def write_index(root: Path, index: dict) -> Path:
@@ -434,7 +445,7 @@ def write_index(root: Path, index: dict) -> Path:
         (tmp / "index.json").write_text(json.dumps(index, ensure_ascii=False, indent=1), encoding="utf-8")
         _write_markdown(tmp, index)
         for name in CARRY:
-            _carry(name, [final, *leftovers, *_fresh_olds(root, leftovers)], tmp)
+            _carry(name, [final, *leftovers, *_fresh_olds(root, leftovers)], tmp, live=final)
         moved = final.exists()
         if moved:
             _rename_retry(final, old)
