@@ -23,6 +23,7 @@ from pathlib import Path
 
 from ..evidence import (LABEL_ABSTRACT, LABEL_BODY, LABEL_EXCERPTS, LABEL_NONE, LABEL_SECONDARY, derive_label,
                         format_locator)
+from ..handoff import lineage_evidence_problems, rows_for_node
 from ..viz import tokens
 
 LANE_W, X0, BOX_W, BOX_H, STACK, TOP = 132, 58, 120, 38, 46, 74
@@ -944,10 +945,8 @@ def node_levels(L):
     (or the node id in an optional row field 'node')."""
     out = defaultdict(list)
     for n in L.get("nodes", []):
-        for r in L.get("rows", []):
-            if (r.get("node") == n.get("id") or (n.get("openalex") and r.get("openalex") == n["openalex"])
-                    or (n.get("url") and r.get("url") == n["url"])):
-                out[n["id"]].append(r.get("level"))
+        for r in rows_for_node(L.get("rows", []), n):
+            out[n["id"]].append(r.get("level"))
     return out
 
 
@@ -1676,6 +1675,8 @@ def main(argv=None):
     if L is None:
         sys.exit(f"{work/'lineage.json'} not found")
     errs = validate(L)
+    if not errs:
+        errs = [f"{p['code']}: {p['location']}: {p['message']}" for p in lineage_evidence_problems(L, work)]
     if errs:
         sys.exit("lineage.json problems:\n  - " + "\n  - ".join(errs))
     for w in warnings(L):

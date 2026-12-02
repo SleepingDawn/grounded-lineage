@@ -248,10 +248,11 @@ def build_parser() -> argparse.ArgumentParser:
         "mcp-server",
         help="Start the MCP tool process over standard I/O.",
     )
-    subcommands.add_parser(
+    setup = subcommands.add_parser(
         "setup",
-        help="Install the canonical skill for the current Codex and Claude Code user.",
+        help="Install or inspect skills for the current Codex and Claude Code user.",
     )
+    setup.add_argument("--check", action="store_true", help="report installed skill versions without changing files")
     add_domain = subcommands.add_parser(
         "add-domain",
         help="Add a domain to the built-in SNU proxy domain list.",
@@ -497,7 +498,9 @@ def run(args: argparse.Namespace) -> int:
         return run_mcp_server()
 
     if args.command == "setup":
-        from scholarly_access_agent.installer import main as install_skills
+        from scholarly_access_agent.installer import check_installations, main as install_skills
+        if args.check:
+            return check_installations(Path.home())
         install_skills()
         return 0
 

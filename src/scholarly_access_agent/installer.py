@@ -1,4 +1,6 @@
 """Install only skill instructions; never package sessions or downloaded PDFs."""
+import hashlib
+import json
 from pathlib import Path
 import shutil
 import zipfile
@@ -13,6 +15,46 @@ if not (SKILLS_DIR / SKILLS[0]).is_dir():
     SKILLS_DIR = Path(sysconfig.get_path("data")) / "share/snu-research-agent"
     ROOT = Path.cwd()
 SOURCE = SKILLS_DIR / SKILLS[0]  # kept for callers that expect the main skill path
+RUNTIME_HINT = "references/local-runtime.md"
+
+
+def fingerprint(files):
+    return hashlib.sha256(json.dumps(files, sort_keys=True).encode("utf-8")).hexdigest()
+
+
+def skill_files(folder):
+    files = {}
+    for path in sorted(folder.rglob("*")):
+        rel = path.relative_to(folder).as_posix()
+        if path.is_file() and rel != RUNTIME_HINT:
+            content = path.read_bytes()
+            if path.suffix.lower() in (".md", ".json", ".yml", ".yaml"):
+                content = content.replace(b"\r\n", b"\n")
+            files[rel] = hashlib.sha256(content).hexdigest()
+    return files
+
+
+def inspect_installation(source, destination):
+    expected, actual = skill_files(source), skill_files(destination)
+    missing = sorted(expected.keys() - actual.keys())
+    changed = sorted(k for k in expected.keys() & actual.keys() if expected[k] != actual[k])
+    extra = sorted(actual.keys() - expected.keys())
+    status = ("source_missing" if "SKILL.md" not in expected else
+              "missing" if "SKILL.md" not in actual else
+              "drift" if missing or changed else "current")
+    # Unmanaged client files are listed separately from the shipped-content version.
+    installed_core = {k: actual[k] for k in expected.keys() & actual.keys()}
+    return {"status": status, "source_path": str(source), "installed_path": str(destination),
+            "source_version": fingerprint(expected), "installed_version": fingerprint(installed_core),
+            "missing": missing, "changed": changed, "extra": extra}
+
+
+def check_installations(home):
+    entries = {client: {name: inspect_installation(SKILLS_DIR / name, home / client / "skills" / name)
+                        for name in SKILLS} for client in (".codex", ".claude")}
+    ok = all(row["status"] == "current" for skills in entries.values() for row in skills.values())
+    print(json.dumps({"ok": ok, "clients": entries}, ensure_ascii=False, indent=2))
+    return 0 if ok else 1
 
 
 def install(destination: Path, executable: Path, source: Path = SOURCE):

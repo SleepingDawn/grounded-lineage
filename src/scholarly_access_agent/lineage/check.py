@@ -17,6 +17,7 @@ from __future__ import annotations
 import argparse
 from pathlib import Path
 
+from ..handoff import lineage_evidence_problems
 from .page import load, missing_evidence, validate, warnings, width_budget
 
 
@@ -32,6 +33,9 @@ def main(argv=None) -> int:
         print(f"{path} not found")
         return 1
     errs = validate(L)
+    if not errs:
+        errs = [f"{p['code']}: {p['location']}: {p['message']}"
+                for p in lineage_evidence_problems(L, Path(a.work_dir))]
     for e in errs:
         print("problem:", e)
     summary = []

@@ -620,11 +620,19 @@ def main(argv=None) -> int:
     cov.add_argument("--era-focus", choices=("both", "origin", "current"), default="both",
                      help="the era the question asks about; only switches off the warning for the other era")
     cov.add_argument("--json", action="store_true", help="print JSON")
+    handoff = sub.add_parser("handoff", help="Validate a review and list reusable evidence for the next skill (JSON).")
+    handoff.add_argument("path", help="topic folder")
     a = ap.parse_args(argv)
 
     if not Path(a.path).expanduser().is_dir():
         print(f"not a folder: {a.path}", file=sys.stderr)
         return 2
+    if a.command == "handoff":
+        from .handoff import review_handoff
+
+        result = review_handoff(Path(a.path).expanduser())
+        print(json.dumps(result, ensure_ascii=False, indent=2))
+        return 0 if result["ok"] else 1
     if a.command == "coverage":
         from .coverage import coverage, text
         res = coverage(Path(a.path).expanduser(), a.era_focus)

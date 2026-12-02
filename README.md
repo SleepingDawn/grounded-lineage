@@ -100,6 +100,8 @@ All commands are `scholarly-access-agent <command>`; `<command> -h` lists option
 | Area | Command | Purpose |
 | --- | --- | --- |
 | Setup | `setup` | Install the skills for the current Codex and Claude Code user |
+| Check installed skills | `setup --check` | Compare the installed files with this checkout or package, report content fingerprints and missing or changed files |
+| Review handoff | `evidence handoff <Topic>` | Validate linked lineage evidence and emit evidence keys, reading levels, versions and locators for topic recommendation |
 | | `doctor` | Runtime and session presence; `--probe <URL>` checks validity with one temporary download |
 | | `mcp-server` | Start the MCP server (`snu-library`) over stdio |
 | | `add-domain` | Add a domain to the SNU proxy list |
