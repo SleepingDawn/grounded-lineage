@@ -63,14 +63,54 @@ class PapersIndexTest(unittest.TestCase):
         self.assertEqual(len(index["works"]), 2)
         self.assertTrue(any(w["code"] == "same_title_different_ids" for w in index["warnings"]))
 
-    def test_unreadable_record_listed_with_errors(self):
+    def test_unreadable_record_is_not_a_work_but_is_listed_and_warned(self):
         self.put("A", "bad", "{not json")
+        self.put("A", "legacy", [record(doi="10.1234/legacy")])
         self.put("A", "ok", record(doi="10.1234/x"))
         index = papers.build_index(self.root)
         rows = [r for w in index["works"] for r in w["records"]]
-        bad = next(r for r in rows if r["stem"] == "bad")
-        self.assertGreaterEqual(bad["lint_errors"], 1)
-        self.assertEqual(len(rows), 2)
+        self.assertEqual([r["stem"] for r in rows], ["ok"])
+        self.assertEqual(sorted(u["stem"] for u in index["unreadable"]), ["bad", "legacy"])
+        legacy = next(u for u in index["unreadable"] if u["stem"] == "legacy")
+        self.assertEqual(set(legacy), {"topic", "stem", "path", "error"})
+        self.assertEqual(legacy["path"], "A/evidence/legacy.json")
+        self.assertIn("not a JSON object", legacy["error"])
+        warns = [w for w in index["warnings"] if w["code"] == "unreadable_records"]
+        self.assertEqual(len(warns), 1)  # one per topic
+        self.assertIn("A/evidence/legacy.json", warns[0]["message"])
+        self.assertIn("A/evidence/bad.json", warns[0]["message"])
+        self.assertIn("not searchable", warns[0]["message"])
+
+    def test_unreadable_record_markdown_and_cli_count(self):
+        self.put("A", "legacy", [record(doi="10.1234/legacy")])
+        self.put("A", "ok", record(doi="10.1234/x"))
+        self.put("B", "only_bad", "{nope")
+        from scholarly_access_agent.cli import main as cli_main
+        import io
+        from contextlib import redirect_stdout
+        buf = io.StringIO()
+        with redirect_stdout(buf):
+            code = cli_main(["papers", "index", "--root", str(self.root)])
+        self.assertEqual(code, 0)
+        self.assertIn("1 works, 1 records, 2 unreadable", buf.getvalue())
+        self.assertIn("warning [unreadable_records]", buf.getvalue())
+        topic = (self.root / "_papers" / "topics" / "A.md").read_text(encoding="utf-8")
+        self.assertIn("Unreadable evidence files", topic)
+        self.assertIn("A/evidence/legacy.json", topic)
+        self.assertTrue((self.root / "_papers" / "topics" / "B.md").is_file())
+        self.assertIn("unreadable", (self.root / "_papers" / "README.md").read_text(encoding="utf-8"))
+
+    def test_lookup_of_unreadable_papers_id_is_not_found(self):
+        self.put("A", "legacy", [record(doi="10.1234/legacy")])
+        self.put("A", "ok", record(doi="10.1234/x"))
+        out = papers.lookup(self.root, ["10.1234/legacy", "10.1234/x"], rebuild=True)
+        self.assertEqual([r["found"] for r in out["results"]], [False, True])
+
+    def test_id_less_records_do_not_trigger_same_title_warning(self):
+        self.put("A", "p", record(title="Same Title"))
+        self.put("B", "p", record(title="Same Title"))
+        index = papers.build_index(self.root)
+        self.assertFalse(any(w["code"] == "same_title_different_ids" for w in index["warnings"]))
 
     def test_reused_record_nests_under_root(self):
         self.put("A", "s", record(doi="10.1234/x"))
@@ -296,6 +336,74 @@ class PapersIndexTest(unittest.TestCase):
         self.assertTrue(fresh.exists())
         self.assertIn("works", json.loads((out / "index.json").read_text(encoding="utf-8")))
 
+    def test_moved_aside_dir_is_fresh_and_survives_a_concurrent_recover(self):
+        self.put("A", "x", record(doi="10.1234/x"))
+        out = papers.write_index(self.root, papers.build_index(self.root))
+        self.age(out)  # an old index dir keeps its old mtime when renamed on NTFS
+        seen = {}
+        real = papers._rename_retry
+
+        def spy(src, dst, *a, **k):
+            if src.name.startswith("_papers.tmp"):  # the window: old moved aside, new not yet in place
+                asides = [p for p in self.root.iterdir() if p.name.startswith("_papers.old-")]
+                seen["asides"] = len(asides)
+                seen["age"] = time.time() - asides[0].stat().st_mtime
+                seen["left"] = papers._recover(self.root)  # what a concurrent run would do now
+                seen["final_exists"] = (self.root / "_papers").exists()
+                seen["asides_after"] = len([p for p in self.root.iterdir() if p.name.startswith("_papers.old-")])
+            return real(src, dst, *a, **k)
+
+        with mock.patch.object(papers, "_rename_retry", spy):
+            papers.write_index(self.root, papers.build_index(self.root))
+        self.assertEqual(seen["asides"], 1)
+        self.assertLess(seen["age"], papers.STALE_SECONDS)
+        self.assertEqual(seen["left"], [])
+        self.assertFalse(seen["final_exists"])  # not restored under the first run
+        self.assertEqual(seen["asides_after"], 1)
+        self.assertTrue((self.root / "_papers" / "index.json").is_file())
+
+    def test_carry_reads_a_fresh_old_dir_without_deleting_it(self):
+        fresh = self.root / "_papers.old-1-2"
+        fresh.mkdir()
+        (fresh / "keep.json").write_text("{}", encoding="utf-8")
+        self.put("A", "x", record(doi="10.1234/x"))
+        with mock.patch.object(papers, "CARRY", ("keep.json",)):
+            out = papers.write_index(self.root, papers.build_index(self.root))
+        self.assertTrue((out / "keep.json").is_file())
+        self.assertTrue(fresh.exists())
+
+    def test_vanished_record_is_skipped_with_warning(self):
+        self.put("A", "x", record(doi="10.1234/x"))
+        gone = self.put("A", "y", record(doi="10.1234/y"))
+        real_stat = Path.stat
+
+        def stat(self, *a, **k):
+            if self.name == gone.name:
+                raise FileNotFoundError(self.name)
+            return real_stat(self, *a, **k)
+
+        with mock.patch.object(Path, "stat", stat):
+            index = papers.build_index(self.root)
+        self.assertEqual([r["stem"] for w in index["works"] for r in w["records"]], ["x"])
+        self.assertTrue(any(w["code"] == "record_vanished" and "y.json" in w["message"] for w in index["warnings"]))
+
+    def test_built_epoch_is_taken_before_the_scan(self):
+        self.put("A", "x", record(doi="10.1234/x"))
+        order = []
+        real_scan, real_time = papers.scan, time.time
+
+        def scan(*a, **k):
+            order.append("scan")
+            return real_scan(*a, **k)
+
+        def clock():
+            order.append("time")
+            return real_time()
+
+        with mock.patch.object(papers, "scan", scan), mock.patch.object(papers.time, "time", clock):
+            papers.build_index(self.root)
+        self.assertLess(order.index("time"), order.index("scan"))
+
     def test_dir_vanishing_during_scan_does_not_raise(self):
         ghost = self.root / "_papers.old-9-9"
         ghost.mkdir()
@@ -472,6 +580,22 @@ class PapersLookupReuseTest(unittest.TestCase):
         single = papers.lookup(self.root, ["10.1234/x"])["results"][0]
         self.assertEqual(single["also"], [])
         self.assertNotIn("ambiguous", single)
+
+    def test_cli_lookup_lock_message_only_for_the_index_write(self):
+        self.put("A", "d", record(doi="10.1234/x"))
+        from scholarly_access_agent.cli import main as cli_main
+        import io
+        from contextlib import redirect_stderr, redirect_stdout
+        err = io.StringIO()
+        with mock.patch.object(papers, "write_index", side_effect=PermissionError(13, "Access denied")):
+            with redirect_stdout(io.StringIO()), redirect_stderr(err):
+                code = cli_main(["papers", "lookup", "10.1234/x", "--rebuild", "--root", str(self.root)])
+        self.assertEqual(code, 1)
+        self.assertIn("could not swap _papers into place", err.getvalue())
+        with mock.patch.object(papers, "build_index", side_effect=PermissionError(13, "unrelated")):
+            with redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()):
+                with self.assertRaises(PermissionError):
+                    cli_main(["papers", "lookup", "10.1234/x", "--rebuild", "--root", str(self.root)])
 
     def test_cli_lookup_missing_file_exits_2(self):
         from scholarly_access_agent.cli import main as cli_main

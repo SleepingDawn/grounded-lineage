@@ -57,6 +57,7 @@ def _record_row(root: Path, topic: Path, file: Path) -> tuple[dict, Any]:
     if error or not isinstance(data, dict):
         row["lint_errors"] = 1
         row["error"] = error or "record is not a JSON object"
+        row["unreadable"] = True  # not a record at all: kept out of the works, listed under index["unreadable"]
         return row, None
     try:
         _fill_row(row, data, name, topic)
@@ -96,11 +97,16 @@ def _fill_row(row: dict, data: dict, name: str, topic: Path) -> None:
         row["adds_reading"] = bool(evidence.fresh_locators(data))
 
 
-def scan(root: Path) -> list[tuple[dict, Any]]:
+def scan(root: Path, skipped: list[Path] | None = None) -> list[tuple[dict, Any]]:
+    """Every topic's records; a file that vanishes between listing and reading is skipped (and noted in `skipped`)."""
     out = []
     for topic in topic_dirs(root):
         for file in sorted((topic / "evidence").glob("*.json")):
-            out.append(_record_row(root, topic, file))
+            try:
+                out.append(_record_row(root, topic, file))
+            except OSError:
+                if skipped is not None:
+                    skipped.append(file)
     return out
 
 
@@ -176,9 +182,23 @@ def _unique(base: str, taken: set[str], sep: str) -> str:
 
 def build_index(root: Path, today: str | None = None) -> dict:
     root = Path(root)
-    items = scan(root)
+    built_epoch = time.time()  # taken before the scan: a record written during it still reads as newer
+    skipped: list[Path] = []
+    scanned = scan(root, skipped)
+    items = [(row, data) for row, data in scanned if not row.get("unreadable")]
+    unreadable = [{"topic": row["topic"], "stem": row["stem"], "path": row["path"], "error": row["error"]}
+                  for row, _ in scanned if row.get("unreadable")]
     by_origin = {(row["topic"], row["stem"]): i for i, (row, _) in enumerate(items)}
     warnings: list[dict] = []
+    for file in skipped:
+        warnings.append({"code": "record_vanished", "message":
+                         f"{file.relative_to(root).as_posix()} disappeared while the index was being built; skipped"})
+    for topic in sorted({u["topic"] for u in unreadable}):
+        files = [u for u in unreadable if u["topic"] == topic]
+        warnings.append({"code": "unreadable_records", "message":
+                         f"{topic}: {len(files)} evidence file(s) cannot be read ("
+                         + ", ".join(f"{u['path']}: {u['error']}" for u in files)
+                         + "); their papers are not searchable by lookup/reuse until fixed"})
     copies: dict[int, list[dict]] = {}
     standalone: list[tuple[dict, Any]] = []
     for row, data in items:
@@ -221,13 +241,13 @@ def build_index(root: Path, today: str | None = None) -> dict:
     for work in works:
         titles.setdefault(_norm_title(work["title"]), []).append(work)
     for title, same in titles.items():
+        same = [w for w in same if any(w["ids"].values())]  # id-less records have only their stem as a title
         if title and len(same) > 1:
             warnings.append({"code": "same_title_different_ids", "message":
                              f"same title, different ids, kept apart: {same[0]['title']!r} -> "
                              + ", ".join(w["key"] for w in same)})
-    now = time.time()
-    return {"built_on": today or date.today().isoformat(), "built_epoch": now, "root": str(root),
-            "works": works, "warnings": warnings}
+    return {"built_on": today or date.today().isoformat(), "built_epoch": built_epoch, "root": str(root),
+            "works": works, "unreadable": unreadable, "warnings": warnings}
 
 
 # ---------------------------------------------------------------- render
@@ -271,10 +291,14 @@ def _work_md(work: dict) -> str:
     return "\n".join(lines)
 
 
-def _topic_md(topic: str, works: list[dict]) -> str:
+def _topic_md(topic: str, works: list[dict], unreadable: list[dict] | None = None) -> str:
     lines = [f"# {topic}", "", f"Report: `{topic}/{topic}.html`", "", "## Works", ""]
     lines += [f"- [[works/{w['slug']}]] — {_clip(w['title'], 120)} ({w['year'] or 'n.d.'}, {_best_level(w)})"
               for w in sorted(works, key=lambda w: w["slug"])]
+    if unreadable:
+        lines += ["", "## Unreadable evidence files", "",
+                  "Not in the index (not searchable by lookup/reuse) until fixed:", ""]
+        lines += [f"- `{u['path']}`: {_clip(u['error'], 200)}" for u in unreadable]
     return "\n".join(lines) + "\n"
 
 
@@ -283,7 +307,9 @@ README = """# Paper index
 Derived from every topic's `evidence/*.json` by `scholarly-access-agent papers index`; topic folders are the
 source of truth, so edit those and rebuild rather than editing here. `index.json` is the machine index
 (one entry per work, its per-topic records, read depth and results); `works/<slug>.md` has one note per work
-and `topics/<Topic>.md` lists a topic's works. Before reading a candidate paper, look it up here
+and `topics/<Topic>.md` lists a topic's works. An evidence file that cannot be read (bad JSON, not a JSON object)
+is not a work: it is listed under `unreadable` in `index.json` and on its topic page, and its paper cannot be
+found by lookup or reuse until the file is fixed. Before reading a candidate paper, look it up here
 (`scholarly-access-agent papers lookup`) and reuse an existing record instead of re-reading it.
 """
 
@@ -296,8 +322,12 @@ def _write_markdown(out: Path, index: dict) -> None:
         (out / "works" / f"{work['slug']}.md").write_text(_work_md(work), encoding="utf-8")
         for topic in _topics_of(work):
             per_topic.setdefault(topic, []).append(work)
+    broken: dict[str, list[dict]] = {}
+    for item in index.get("unreadable") or []:
+        broken.setdefault(item["topic"], []).append(item)
+        per_topic.setdefault(item["topic"], [])
     for topic, works in per_topic.items():
-        (out / "topics" / f"{topic}.md").write_text(_topic_md(topic, works), encoding="utf-8")
+        (out / "topics" / f"{topic}.md").write_text(_topic_md(topic, works, broken.get(topic)), encoding="utf-8")
     (out / "README.md").write_text(README, encoding="utf-8")
 
 
@@ -353,6 +383,34 @@ def _recover(root: Path) -> list[Path]:
     return olds
 
 
+def _fresh_olds(root: Path, stale: list[Path]) -> list[Path]:
+    """Old-index dirs younger than STALE_SECONDS (possibly a concurrent run's), newest first. Reading a carry
+    file from one is harmless; restoring or deleting one is not, so only the stale ones get that."""
+    out = []
+    try:
+        found = [p for p in root.glob(f"{INDEX_DIR}.old-*") if p not in stale]
+    except OSError:
+        return out
+    for path in found:
+        try:
+            out.append((path.stat().st_mtime, path))
+        except OSError:
+            continue
+    return [p for _, p in sorted(out, reverse=True)]
+
+
+def _carry(name: str, sources: list[Path], tmp: Path) -> None:
+    """Copy `name` from the first source dir that has it; a dir that vanishes meanwhile is skipped."""
+    for folder in sources:
+        file = folder / name
+        try:
+            if file.is_file():
+                shutil.copy2(file, tmp / name)
+                return
+        except FileNotFoundError:
+            continue
+
+
 def write_index(root: Path, index: dict) -> Path:
     """Render into a temp dir, then swap it in. Windows cannot rename over a directory, so move the old aside."""
     root = Path(root)
@@ -364,12 +422,14 @@ def write_index(root: Path, index: dict) -> Path:
         (tmp / "index.json").write_text(json.dumps(index, ensure_ascii=False, indent=1), encoding="utf-8")
         _write_markdown(tmp, index)
         for name in CARRY:
-            source = next((d / name for d in [final, *leftovers] if (d / name).is_file()), None)
-            if source:
-                shutil.copy2(source, tmp / name)
+            _carry(name, [final, *leftovers, *_fresh_olds(root, leftovers)], tmp)
         moved = final.exists()
         if moved:
             _rename_retry(final, old)
+            try:  # a renamed dir keeps its old mtime (NTFS): refresh it so a concurrent run sees it as live
+                os.utime(old)
+            except OSError:
+                pass
         try:
             _rename_retry(tmp, final)
         except BaseException:
@@ -386,6 +446,10 @@ def write_index(root: Path, index: dict) -> Path:
 
 # ---------------------------------------------------------------- lookup
 
+class IndexLockError(OSError):
+    """Writing the rebuilt index failed on a Windows file lock (lookup --rebuild)."""
+
+
 def _load_index(root: Path, rebuild: bool) -> tuple[dict, bool]:
     path = root / INDEX_DIR / "index.json"
     if not rebuild and path.is_file():
@@ -399,7 +463,12 @@ def _load_index(root: Path, rebuild: bool) -> tuple[dict, bool]:
             pass  # unreadable index: treat as missing
     index = build_index(root)
     if rebuild:
-        write_index(root, index)
+        try:
+            write_index(root, index)
+        except OSError as exc:
+            if _is_lock_error(exc):
+                raise IndexLockError(str(exc)) from exc  # only the index write gets the lock message
+            raise
         return index, False
     return index, True  # no usable index: answered from a fresh in-memory build, nothing written
 
@@ -571,9 +640,7 @@ def main(argv=None) -> int:
             return 2
         try:
             result = lookup(root, ids, rebuild=args.rebuild)
-        except OSError as exc:
-            if not _is_lock_error(exc):
-                raise
+        except IndexLockError as exc:
             print(f"{LOCK_MESSAGE}: {exc}", file=sys.stderr)
             return 1
         print(json.dumps(result, ensure_ascii=False, indent=1))
@@ -597,7 +664,9 @@ def main(argv=None) -> int:
             print(json.dumps(index, ensure_ascii=False, indent=1))
         else:
             records = sum(len(w["records"]) for w in index["works"])
-            print(f"{len(index['works'])} works, {records} records -> {out}")
+            bad = len(index.get("unreadable") or [])
+            print(f"{len(index['works'])} works, {records} records"
+                  + (f", {bad} unreadable" if bad else "") + f" -> {out}")
             for w in index["warnings"]:
                 print(f"warning [{w['code']}]: {w['message']}")
     return 0
