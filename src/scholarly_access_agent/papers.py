@@ -400,14 +400,15 @@ def _fresh_olds(root: Path, stale: list[Path]) -> list[Path]:
 
 
 def _carry(name: str, sources: list[Path], tmp: Path) -> None:
-    """Copy `name` from the first source dir that has it; a dir that vanishes meanwhile is skipped."""
+    """Copy `name` from the first source dir that has it. A source that vanishes or is locked meanwhile (another
+    run deleting its _papers.old-*: FileNotFoundError, or PermissionError while delete-pending) is skipped."""
     for folder in sources:
         file = folder / name
         try:
             if file.is_file():
                 shutil.copy2(file, tmp / name)
                 return
-        except FileNotFoundError:
+        except OSError:
             continue
 
 

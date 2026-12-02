@@ -372,6 +372,41 @@ class PapersIndexTest(unittest.TestCase):
         self.assertTrue((out / "keep.json").is_file())
         self.assertTrue(fresh.exists())
 
+    def test_carry_source_that_raises_permission_error_is_skipped(self):
+        stuck = self.root / "_papers.old-1-2"  # another run's old dir, delete-pending on Windows
+        stuck.mkdir()
+        (stuck / "keep.json").write_text('{"from": "stuck"}', encoding="utf-8")
+        self.put("A", "x", record(doi="10.1234/x"))
+        orig = papers.shutil.copy2
+
+        def copy2(src, dst, *a, **k):
+            if Path(src).parent == stuck:
+                raise PermissionError(13, "Access denied")
+            return orig(src, dst, *a, **k)
+
+        with mock.patch.object(papers, "CARRY", ("keep.json",)), mock.patch.object(papers.shutil, "copy2", copy2):
+            out = papers.write_index(self.root, papers.build_index(self.root))  # must not raise
+        self.assertFalse((out / "keep.json").exists())  # nothing else to carry from
+        self.assertEqual(len(json.loads((out / "index.json").read_text(encoding="utf-8"))["works"]), 1)
+
+    def test_carry_falls_through_to_the_next_source_after_a_permission_error(self):
+        first, second = self.root / "first", self.root / "second"
+        for folder, tag in ((first, "first"), (second, "second")):
+            folder.mkdir()
+            (folder / "keep.json").write_text(tag, encoding="utf-8")
+        tmp = self.root / "tmp"
+        tmp.mkdir()
+        orig = papers.shutil.copy2
+
+        def copy2(src, dst, *a, **k):
+            if Path(src).parent == first:
+                raise PermissionError(13, "Access denied")
+            return orig(src, dst, *a, **k)
+
+        with mock.patch.object(papers.shutil, "copy2", copy2):
+            papers._carry("keep.json", [first, second], tmp)
+        self.assertEqual((tmp / "keep.json").read_text(encoding="utf-8"), "second")
+
     def test_vanished_record_is_skipped_with_warning(self):
         self.put("A", "x", record(doi="10.1234/x"))
         gone = self.put("A", "y", record(doi="10.1234/y"))
