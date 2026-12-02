@@ -260,5 +260,141 @@ class PapersIndexTest(unittest.TestCase):
         self.assertTrue((self.root / "_papers" / "index.json").is_file())
 
 
+class PapersLookupReuseTest(unittest.TestCase):
+    setUp = PapersIndexTest.setUp
+    put = PapersIndexTest.put
+
+    def built(self):
+        papers.write_index(self.root, papers.build_index(self.root))
+
+    def test_lookup_accepts_doi_url_arxiv_openalex(self):
+        self.put("A", "d", record(doi="10.1234/X"))
+        self.put("A", "p", record(paper_id="arXiv:2206.07697"))
+        self.put("A", "o", record(openalex="W123"))
+        self.built()
+        out = papers.lookup(self.root, ["https://doi.org/10.1234/X", "arXiv:2206.07697", "W123", "10.9999/none"])
+        found = [r["found"] for r in out["results"]]
+        self.assertEqual(found, [True, True, True, False])
+        self.assertIsNone(out["results"][3]["work"])
+        self.assertEqual(out["results"][0]["work"]["records"][0]["stem"], "d")
+        self.assertFalse(out["stale"])
+
+    def test_lookup_sorts_records_by_level_then_date(self):
+        self.put("A", "weak", {"title": "t", "doi": "10.1234/x", "access": "abstract_only", "criteria": []})
+        self.put("B", "old", record(doi="10.1234/x", read_on="2026-01-01"))
+        self.put("C", "new", record(doi="10.1234/x", read_on="2026-06-01"))
+        self.built()
+        stems = [r["stem"] for r in papers.lookup(self.root, ["10.1234/x"])["results"][0]["work"]["records"]]
+        self.assertEqual(stems, ["new", "old", "weak"])
+
+    def test_lookup_flags_stale_index(self):
+        path = self.put("A", "x", record(doi="10.1234/x"))
+        self.built()
+        later = time.time() + 120
+        os.utime(path, (later, later))
+        self.assertTrue(papers.lookup(self.root, ["10.1234/x"])["stale"])
+        self.assertFalse(papers.lookup(self.root, ["10.1234/x"], rebuild=True)["stale"])
+
+    def test_lookup_without_index_is_stale(self):
+        self.put("A", "x", record(doi="10.1234/x"))
+        out = papers.lookup(self.root, ["10.1234/x"])
+        self.assertTrue(out["stale"])
+        self.assertTrue(out["results"][0]["found"])
+
+    def reuse_source(self, **extra):
+        self.put("A", "a", record(doi="10.1234/x", paper_id="10.1234/x", read_on="2026-05-05", source_file="pdfs/a.pdf",
+                                  results=[{"id": "r1", "quantity": "q", "value": 1, "unit": "u", "pdf_page": 3}], **extra))
+        (self.root / "B").mkdir(exist_ok=True)
+        return self.root / "B"
+
+    def test_reuse_marks_copy(self):
+        into = self.reuse_source()
+        path = papers.reuse(self.root, "A/a", into, today="2026-12-02")
+        self.assertEqual(path, into / "evidence" / "a.json")
+        src = json.loads((self.root / "A" / "evidence" / "a.json").read_text(encoding="utf-8"))
+        copy = json.loads(path.read_text(encoding="utf-8"))
+        origin = copy["reused_from"]
+        self.assertEqual(set(origin), {"topic", "stem", "read_on", "copied_on", "source_sha256", "label", "via"})
+        self.assertEqual((origin["topic"], origin["stem"], origin["read_on"], origin["copied_on"], origin["via"]),
+                         ("A", "a", "2026-05-05", "2026-12-02", []))
+        import hashlib
+        self.assertEqual(origin["source_sha256"],
+                         hashlib.sha256((self.root / "A" / "evidence" / "a.json").read_bytes()).hexdigest())
+        self.assertTrue(all(c["inherited"] for c in copy["criteria"]))
+        self.assertTrue(all(e["copied"] for c in copy["criteria"] for e in c["evidence"]))
+        self.assertEqual(copy["results"], src["results"])
+        self.assertNotIn("inherited", src["criteria"][0])
+        from scholarly_access_agent import evidence
+        report = evidence.lint_folder(into)
+        self.assertEqual([f for f in report["findings"] if f["level"] == "error"], [])
+
+    def test_reuse_rewrites_source_file(self):
+        into = self.reuse_source()
+        copy = json.loads(papers.reuse(self.root, "A/a", into).read_text(encoding="utf-8"))
+        self.assertEqual(copy["source_file"], "../A/pdfs/a.pdf")
+
+    def test_reuse_with_new_stem(self):
+        into = self.reuse_source()
+        self.assertEqual(papers.reuse(self.root, "A/a", into, stem="renamed").name, "renamed.json")
+
+    def test_reuse_follows_to_root(self):
+        into_b = self.reuse_source()
+        papers.reuse(self.root, "A/a", into_b, today="2026-12-01")
+        (self.root / "C").mkdir()
+        path = papers.reuse(self.root, "B/a", self.root / "C", today="2026-12-02")
+        copy = json.loads(path.read_text(encoding="utf-8"))
+        self.assertEqual((copy["reused_from"]["topic"], copy["reused_from"]["stem"]), ("A", "a"))
+        self.assertEqual(copy["reused_from"]["via"], ["B/a"])
+        self.assertEqual(copy["reused_from"]["copied_on"], "2026-12-02")
+        self.assertEqual(copy["source_file"], "../A/pdfs/a.pdf")
+        from scholarly_access_agent import evidence
+        self.assertEqual([f for f in evidence.lint_folder(self.root / "C")["findings"] if f["level"] == "error"], [])
+
+    def test_reuse_refuses_existing_target(self):
+        into = self.reuse_source()
+        existing = self.put("B", "a", {"keep": "me"})
+        with self.assertRaisesRegex(papers.ReuseError, "already exists"):
+            papers.reuse(self.root, "A/a", into)
+        self.assertEqual(json.loads(existing.read_text(encoding="utf-8")), {"keep": "me"})
+
+    def test_reuse_refuses_source_with_lint_errors(self):
+        self.put("A", "bad", "{not json")
+        (self.root / "B").mkdir()
+        with self.assertRaises(papers.ReuseError):
+            papers.reuse(self.root, "A/bad", self.root / "B")
+        self.put("A", "inv", record(version_read="bogus"))
+        with self.assertRaisesRegex(papers.ReuseError, "lint"):
+            papers.reuse(self.root, "A/inv", self.root / "B")
+        self.assertFalse((self.root / "B" / "evidence").exists())
+
+    def test_reuse_refuses_missing_source_and_bad_name(self):
+        (self.root / "B").mkdir()
+        with self.assertRaisesRegex(papers.ReuseError, "not found"):
+            papers.reuse(self.root, "A/none", self.root / "B")
+        with self.assertRaisesRegex(papers.ReuseError, "<Topic>/<stem>"):
+            papers.reuse(self.root, "nostem", self.root / "B")
+
+    def test_cli_lookup_and_reuse(self):
+        into = self.reuse_source()
+        from scholarly_access_agent.cli import main as cli_main
+        import io
+        from contextlib import redirect_stdout, redirect_stderr
+        buf = io.StringIO()
+        with redirect_stdout(buf):
+            code = cli_main(["papers", "lookup", "10.1234/x", "--root", str(self.root)])
+        self.assertEqual(code, 0)
+        self.assertTrue(json.loads(buf.getvalue())["results"][0]["found"])
+        buf = io.StringIO()
+        with redirect_stdout(buf):
+            code = cli_main(["papers", "reuse", "A/a", "--into", str(into), "--root", str(self.root)])
+        self.assertEqual(code, 0)
+        self.assertTrue((into / "evidence" / "a.json").is_file())
+        err = io.StringIO()
+        with redirect_stdout(io.StringIO()), redirect_stderr(err):
+            code = cli_main(["papers", "reuse", "A/a", "--into", str(into), "--root", str(self.root)])
+        self.assertEqual(code, 1)
+        self.assertIn("already exists", err.getvalue())
+
+
 if __name__ == "__main__":
     unittest.main()

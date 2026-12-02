@@ -5,6 +5,7 @@ Topic folders stay the source of truth; this module only reads them and writes `
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import os
 import re
@@ -357,6 +358,123 @@ def write_index(root: Path, index: dict) -> Path:
     return final
 
 
+# ---------------------------------------------------------------- lookup
+
+def _load_index(root: Path, rebuild: bool) -> tuple[dict, bool]:
+    path = root / INDEX_DIR / "index.json"
+    if not rebuild and path.is_file():
+        try:
+            index = json.loads(path.read_text(encoding="utf-8"))
+            epoch = float(index["built_epoch"])
+            newest = max((f.stat().st_mtime for t in topic_dirs(root) for f in (t / "evidence").glob("*.json")),
+                         default=0.0)
+            return index, newest > epoch
+        except (OSError, ValueError, KeyError, TypeError):
+            pass  # unreadable index: treat as missing
+    index = build_index(root)
+    if rebuild:
+        write_index(root, index)
+        return index, False
+    return index, True  # no usable index: answered from a fresh in-memory build, nothing written
+
+
+def _sort_records(work: dict) -> dict:
+    ordered = sorted(work["records"], key=lambda r: r["read_on"], reverse=True)
+    ordered.sort(key=lambda r: handoff.STRENGTH.get(r["level"], 0), reverse=True)
+    return {**work, "records": ordered}
+
+
+def lookup(root: Path, ids: list[str], rebuild: bool = False) -> dict:
+    """Find the work for each id (DOI, DOI URL, arXiv, OpenAlex); `stale` = index missing or older than a record."""
+    root = Path(root)
+    index, stale = _load_index(root, rebuild)
+    results = []
+    for query in ids:
+        text = str(query).strip()
+        found = handoff.identifiers({"paper_id": text, "doi": text, "url": text, "openalex": text})
+        work = next((w for w in index["works"]
+                     if any(v in w["ids"].get(k, []) for k, vs in found.items() for v in vs)), None)
+        results.append({"query": query, "found": work is not None,
+                        "work": _sort_records(work) if work else None})
+    return {"stale": stale, "results": results}
+
+
+# ---------------------------------------------------------------- reuse
+
+class ReuseError(Exception):
+    """A reuse request that was refused; the message says why."""
+
+
+def _source_record(root: Path, topic: str, stem: str) -> tuple[Path, dict]:
+    file = root / topic / "evidence" / f"{stem}.json"
+    if not file.is_file():
+        raise ReuseError(f"source record {topic}/{stem} not found ({file})")
+    data, error = evidence._load(file)
+    if error or not isinstance(data, dict):
+        raise ReuseError(f"source record {topic}/{stem} is unreadable (lint error): {error or 'not a JSON object'}")
+    name = f"{stem}.json"
+    errors = [f for f in evidence.lint_record(data, name) + evidence.lint_reuse(data, name, file.parent.parent)
+              if f["level"] == "error"]
+    if errors:
+        raise ReuseError(f"source record {topic}/{stem} has {len(errors)} lint error(s), fix them first: "
+                         + "; ".join(f"{f['rule']}: {f['message']}" for f in errors[:3]))
+    return file, data
+
+
+def reuse(root: Path, source: str, into: Path, stem: str | None = None, today: str | None = None) -> Path:
+    """Copy `<Topic>/<stem>` into `<into>/evidence/` with provenance; always from the root original."""
+    root, into = Path(root), Path(into)
+    topic, _, name = source.partition("/")
+    if not topic or not name or "/" in name:
+        raise ReuseError(f"source must look like <Topic>/<stem>, got {source!r}")
+    file, data = _source_record(root, topic, name)
+    via: list[str] = []
+    for _ in range(20):  # follow reused_from to the original; each hop passed through goes into via
+        origin = data.get("reused_from")
+        if not isinstance(origin, dict):
+            break
+        if not all(isinstance(origin.get(k), str) and origin[k] for k in ("topic", "stem")):
+            raise ReuseError(f"{topic}/{name} has a reused_from without topic/stem, cannot find the original")
+        via += [v for v in origin.get("via") or [] if isinstance(v, str)] + [f"{topic}/{name}"]
+        topic, name = origin["topic"], origin["stem"]
+        file, data = _source_record(root, topic, name)
+    else:
+        raise ReuseError(f"{source} has a reused_from chain that does not end")
+    new_stem = stem or name
+    if not handoff.STEM.fullmatch(new_stem):
+        raise ReuseError(f"invalid stem {new_stem!r}")
+    if not into.is_dir():
+        raise ReuseError(f"target topic folder not found: {into}")
+    target = into / "evidence" / f"{new_stem}.json"
+    if target.exists():
+        raise ReuseError(f"{target} already exists; refusing to overwrite (pick another --stem)")
+    copy = json.loads(json.dumps(data))
+    for criterion in copy.get("criteria") or []:
+        if isinstance(criterion, dict):
+            criterion["inherited"] = True
+            for loc in criterion.get("evidence") or []:
+                if isinstance(loc, dict):
+                    loc["copied"] = True
+    if copy.get("source_file") and not os.path.isabs(str(copy["source_file"])):
+        pdf = (file.parent.parent / str(copy["source_file"])).resolve()
+        try:
+            copy["source_file"] = Path(os.path.relpath(pdf, into.resolve())).as_posix()
+        except ValueError:  # different drive: keep the original text
+            pass
+    copy["reused_from"] = {
+        "topic": topic, "stem": name, "read_on": _read_on(data, file)[0],
+        "copied_on": today or date.today().isoformat(),
+        "source_sha256": hashlib.sha256(file.read_bytes()).hexdigest(),
+        "label": evidence.derive_label(data)["label"], "via": via}
+    (into / "evidence").mkdir(exist_ok=True)
+    try:
+        with open(target, "x", encoding="utf-8") as fh:  # 'x': never overwrite, even if it appeared meanwhile
+            fh.write(json.dumps(copy, ensure_ascii=False, indent=2) + "\n")
+    except FileExistsError:
+        raise ReuseError(f"{target} already exists; refusing to overwrite (pick another --stem)") from None
+    return target
+
+
 # ---------------------------------------------------------------- cli
 
 def main(argv=None) -> int:
@@ -369,13 +487,38 @@ def main(argv=None) -> int:
     idx = sub.add_parser("index", help="Rebuild <root>/_papers/ from every topic's evidence records.")
     idx.add_argument("--root", help="research root (default: SNU_RESEARCH_ROOT)")
     idx.add_argument("--json", action="store_true", help="print the index as JSON")
+    lk = sub.add_parser("lookup", help="Find the work (and its records) for DOI/arXiv/OpenAlex ids.")
+    lk.add_argument("ids", nargs="*", help="DOI, DOI URL, arXiv id or OpenAlex W id")
+    lk.add_argument("--file", help="text file with one id per line")
+    lk.add_argument("--rebuild", action="store_true", help="rebuild the index first")
+    lk.add_argument("--root", help="research root (default: SNU_RESEARCH_ROOT)")
+    ru = sub.add_parser("reuse", help="Copy an evidence record into a topic with provenance.")
+    ru.add_argument("source", help="<Topic>/<stem> of the record to copy")
+    ru.add_argument("--into", required=True, help="target topic folder")
+    ru.add_argument("--stem", help="stem for the copy (default: the source stem)")
+    ru.add_argument("--root", help="research root (default: SNU_RESEARCH_ROOT)")
     args = ap.parse_args(argv)
-    if args.command == "index":
-        from .lineage.workspace import research_root
-        root = Path(args.root) if args.root else research_root()
-        if not root.is_dir():
-            print(f"research root not found: {root}", file=sys.stderr)
+    from .lineage.workspace import research_root
+    root = Path(args.root) if args.root else research_root()
+    if not root.is_dir():
+        print(f"research root not found: {root}", file=sys.stderr)
+        return 2
+    if args.command == "lookup":
+        ids = list(args.ids)
+        if args.file:
+            ids += [ln.strip() for ln in Path(args.file).read_text(encoding="utf-8").splitlines() if ln.strip()]
+        if not ids:
+            print("give at least one id or --file", file=sys.stderr)
             return 2
+        print(json.dumps(lookup(root, ids, rebuild=args.rebuild), ensure_ascii=False, indent=1))
+    elif args.command == "reuse":
+        try:
+            target = reuse(root, args.source, Path(args.into), stem=args.stem)
+        except ReuseError as exc:
+            print(f"refused: {exc}", file=sys.stderr)
+            return 1
+        print(json.dumps({"copied": str(target), "source": args.source}, ensure_ascii=False, indent=1))
+    elif args.command == "index":
         index = build_index(root)
         out = write_index(root, index)
         if args.json:
