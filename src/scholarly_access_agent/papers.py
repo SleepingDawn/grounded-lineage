@@ -23,11 +23,22 @@ CARRY: tuple[str, ...] = (RATINGS_FILE,)  # files in the old _papers/ copied int
 KINDS = ("doi", "arxiv", "openalex")
 CLIP = 300
 STALE_SECONDS = 3600  # temp/old dirs younger than this may belong to a concurrent run
-RENAME_ATTEMPTS = 10  # directory renames retry on Windows file locks (Dropbox, antivirus, indexer)
-RENAME_DELAY = 0.1  # first backoff in seconds; doubles up to RENAME_DELAY_MAX (about 4 s in all)
-RENAME_DELAY_MAX = 0.6
+RENAME_ATTEMPTS = 14  # directory renames retry on Windows file locks (Dropbox, antivirus, indexer)
+RENAME_DELAY = 0.1  # first backoff in seconds; doubles up to RENAME_DELAY_MAX (about 29 s in all)
+RENAME_DELAY_MAX = 3.2  # Dropbox can hold a just-written folder for tens of seconds
+
+
+def rename_wait_budget(attempts: int = RENAME_ATTEMPTS, delay: float = RENAME_DELAY) -> float:
+    """Total seconds _rename_retry sleeps when every attempt hits a lock."""
+    total = 0.0
+    for _ in range(attempts - 1):
+        total += delay
+        delay = min(delay * 2, RENAME_DELAY_MAX)
+    return total
+
+
 LOCK_MESSAGE = ("could not swap _papers into place (Windows file lock: Dropbox/antivirus holding the new "
-                "folder); rerun in a moment")
+                f"folder) after about {rename_wait_budget():.0f} s of retries; rerun in a moment")
 
 
 # ---------------------------------------------------------------- scan

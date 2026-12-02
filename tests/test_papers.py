@@ -265,6 +265,18 @@ class PapersIndexTest(unittest.TestCase):
         self.assertEqual((out / "index.json").read_text(encoding="utf-8"), before)
         self.assertEqual([p.name for p in self.root.iterdir() if p.name.startswith("_papers")], ["_papers"])
 
+    def test_planned_rename_wait_is_about_thirty_seconds(self):
+        planned = papers.rename_wait_budget()
+        self.assertTrue(25 <= planned <= 35, planned)
+        fake, _ = self._flaky_tmp_rename(PermissionError(13, "Access denied"), fails=None)
+        self.put("A", "x", record(doi="10.1234/x"))
+        with mock.patch.object(Path, "rename", fake), mock.patch.object(papers.time, "sleep") as sleep:
+            with self.assertRaises(PermissionError):
+                papers.write_index(self.root, papers.build_index(self.root))
+        slept = [c.args[0] for c in sleep.call_args_list]
+        self.assertEqual(slept[0], 0.1)  # exponential start unchanged
+        self.assertAlmostEqual(sum(slept), planned)  # what the loop really sleeps is what is announced
+
     def test_non_permission_os_error_is_not_retried(self):
         self.put("A", "x", record(doi="10.1234/x"))
         fake, calls = self._flaky_tmp_rename(FileNotFoundError(2, "gone"), fails=None)
@@ -286,6 +298,7 @@ class PapersIndexTest(unittest.TestCase):
                 code = cli_main(["papers", "index", "--root", str(self.root)])
         self.assertNotEqual(code, 0)
         self.assertIn("could not swap _papers into place", err.getvalue())
+        self.assertIn(f"after about {papers.rename_wait_budget():.0f} s of retries", err.getvalue())
         self.assertNotIn("Traceback", err.getvalue())
         self.assertEqual([p.name for p in self.root.iterdir() if p.name.startswith("_papers")], [])
 
