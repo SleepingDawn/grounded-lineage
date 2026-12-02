@@ -17,7 +17,7 @@ from pathlib import Path
 from typing import Any
 
 from . import evidence, handoff
-from .papers_ratings import INDEX_DIR, RATINGS_FILE, plan_ratings, rate_work, record_ratings, load_ledger, usage_rating  # noqa: F401
+from .papers_ratings import INDEX_DIR, RatingsError, RATINGS_FILE, plan_ratings, rate_work, record_ratings, load_ledger, usage_rating  # noqa: F401
 
 CARRY: tuple[str, ...] = (RATINGS_FILE,)  # files in the old _papers/ copied into the new one
 KINDS = ("doi", "arxiv", "openalex")
@@ -523,11 +523,15 @@ def main(argv=None) -> int:
         except (OSError, ValueError) as exc:
             print(f"cannot read {path}: {exc}", file=sys.stderr)
             return 2
-        if args.command == "ratings-plan":
-            print(json.dumps(plan_ratings(build_index(root), data, load_ledger(root)), ensure_ascii=False, indent=1))
-        else:
-            record_ratings(root, data, date.today().isoformat())
-            print(f"recorded {len(data)} ratings -> {root / INDEX_DIR / RATINGS_FILE}")
+        try:
+            if args.command == "ratings-plan":
+                print(json.dumps(plan_ratings(build_index(root), data, load_ledger(root)), ensure_ascii=False, indent=1))
+            else:
+                n = record_ratings(root, data, date.today().isoformat())
+                print(f"recorded {n} ratings -> {root / INDEX_DIR / RATINGS_FILE}")
+        except RatingsError as exc:
+            print(f"refused: {exc}", file=sys.stderr)
+            return 2
         return 0
     if args.command == "lookup":
         ids = list(args.ids)

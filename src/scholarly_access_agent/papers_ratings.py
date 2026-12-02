@@ -95,48 +95,105 @@ def rate_work(work: dict, root: Path) -> None:
     work["usage_basis"] = [text for rating, text in sorted(basis, key=lambda b: (-b[0], b[1]))]
 
 
-def _row(item: dict, doi: str, rating: int) -> dict:
-    return {"item_id": item["item_id"], "doi": doi, "rating": rating}
+class RatingsError(ValueError):
+    """Bad ratings input or an unreadable ledger; the message says what to fix."""
+
+
+_ARXIV_DOI = re.compile(r"^10\.48550/arxiv\.(.+)$")
+
+
+def _matches(work: dict, key: str) -> bool:
+    if key in {d.lower() for d in work["ids"].get("doi", [])}:
+        return True
+    m = _ARXIV_DOI.match(key)
+    return bool(m) and m.group(1) in {a.lower() for a in work["ids"].get("arxiv", [])}
+
+
+def check_current(current: Any) -> dict[str, dict]:
+    if not isinstance(current, dict):
+        raise RatingsError("--current must be a JSON object: DOI -> {item_id, rating}")
+    for doi, item in current.items():
+        if not isinstance(item, dict) or item.get("item_id") in (None, ""):
+            raise RatingsError(f"--current entry {doi!r} needs an item_id")
+    return current
 
 
 def plan_ratings(index: dict, current: dict[str, dict], ledger: dict[str, dict]) -> dict:
-    """What a ReadCube rating write may do. A rating the user changed since we set it is never overwritten."""
-    cur = {str(k).lower(): v for k, v in current.items()}
+    """What a ReadCube rating write may do. One decision per ReadCube item; a rating the user changed since we
+    set it is never overwritten. An item matching several works takes the highest target."""
+    cur = {str(k).lower(): v for k, v in check_current(current).items()}
+    ledger = ledger or {}
     plan: dict[str, list] = {"set": [], "kept_user": [], "unchanged": [], "not_in_readcube": []}
+    items: dict[str, dict] = {}  # item_id -> {"item", "doi", "target"}, in first-seen order
     for work in index["works"]:
         target = work.get("usage_rating")
         if target is None:
             continue
-        doi = next((d for d in work["ids"].get("doi", []) if d.lower() in cur), None)
-        if doi is None:
+        hits = [k for k in cur if _matches(work, k)]
+        if not hits:
             plan["not_in_readcube"].append({"key": work["key"], "dois": list(work["ids"].get("doi", [])),
                                             "rating": target})
-            continue
-        item = cur[doi.lower()]
-        have, last = item.get("rating"), (ledger or {}).get(item["item_id"])
+        for k in hits:
+            item_id = str(cur[k]["item_id"])
+            slot = items.setdefault(item_id, {"item": cur[k], "doi": k, "target": target})
+            slot["target"] = max(slot["target"], target)
+    for item_id, slot in items.items():
+        target, have, last = slot["target"], slot["item"].get("rating"), ledger.get(item_id)
+        row = {"item_id": item_id, "doi": slot["doi"], "rating": target}
         if have is None:
-            plan["set"].append(_row(item, doi, target))
+            plan["set"].append(row)
         elif last is not None and have == last.get("rating"):
-            plan["set" if have != target else "unchanged"].append(_row(item, doi, target))
+            plan["set" if have != target else "unchanged"].append(row)
         elif have == target:
-            plan["unchanged"].append(_row(item, doi, target))
+            plan["unchanged"].append(row)
         else:
-            plan["kept_user"].append({**_row(item, doi, target), "current": have})
+            plan["kept_user"].append({**row, "current": have})
     return plan
 
 
 def load_ledger(root: Path) -> dict[str, dict]:
-    data = _json(Path(root) / INDEX_DIR / RATINGS_FILE)
-    return data if isinstance(data, dict) else {}
+    path = Path(root) / INDEX_DIR / RATINGS_FILE
+    if not path.exists():
+        return {}
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as exc:
+        raise RatingsError(f"{path} exists but cannot be read ({exc}); fix or move it, it is not overwritten") from exc
+    if not isinstance(data, dict):
+        raise RatingsError(f"{path} is not a JSON object; fix or move it, it is not overwritten")
+    return data
 
 
-def record_ratings(root: Path, applied: list[dict], today: str) -> None:
-    """Merge ratings just written to ReadCube into the ledger (item_id -> rating, date)."""
+def check_applied(applied: Any) -> list[dict]:
+    """Entries safe to record: failed writes (ok false / error) are dropped, malformed entries refuse the call."""
+    if not isinstance(applied, list):
+        raise RatingsError("--applied must be a JSON list of {item_id, rating}")
+    good = []
+    for entry in applied:
+        if not isinstance(entry, dict) or entry.get("item_id") in (None, ""):
+            raise RatingsError(f"--applied entry needs an item_id: {entry!r}")
+        if entry.get("ok") is False or "error" in entry:
+            continue
+        rating = entry.get("rating")
+        if isinstance(rating, bool) or not isinstance(rating, int) or not 1 <= rating <= 5:
+            raise RatingsError(f"--applied entry {entry['item_id']!r} needs an integer rating 1-5, got {rating!r}")
+        good.append(entry)
+    return good
+
+
+def record_ratings(root: Path, applied: list[dict], today: str) -> int:
+    """Merge ratings just written to ReadCube into the ledger; returns how many were recorded."""
+    good = check_applied(applied)
+    ledger = load_ledger(root)  # refuses a corrupt ledger before anything is written
     folder = Path(root) / INDEX_DIR
     folder.mkdir(parents=True, exist_ok=True)
-    ledger = load_ledger(root)
-    for entry in applied:
+    for entry in good:
         ledger[str(entry["item_id"])] = {"rating": entry["rating"], "date": today}
     tmp = folder / f"{RATINGS_FILE}.tmp-{os.getpid()}"
-    tmp.write_text(json.dumps(ledger, ensure_ascii=False, indent=1, sort_keys=True), encoding="utf-8")
-    os.replace(tmp, folder / RATINGS_FILE)
+    try:
+        tmp.write_text(json.dumps(ledger, ensure_ascii=False, indent=1, sort_keys=True), encoding="utf-8")
+        os.replace(tmp, folder / RATINGS_FILE)
+    except BaseException:
+        tmp.unlink(missing_ok=True)
+        raise
+    return len(good)

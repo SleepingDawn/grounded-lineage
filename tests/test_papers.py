@@ -575,6 +575,77 @@ class PapersRatingTest(unittest.TestCase):
         self.assertEqual(code, 0)
         self.assertIn("i1", (self.root / "_papers" / "readcube_ratings.json").read_text(encoding="utf-8"))
 
+    def test_plan_one_decision_per_item_with_max_target(self):
+        self.put("A", "a", record(doi="10.1234/x", paper_id="arXiv:2401.00001"))
+        self.put("B", "b", record(doi="10.1234/y", paper_id="arXiv:2401.00001"))
+        self.put("C", "c", record(doi="10.1234/x", paper_id="arXiv:2401.00002"))
+        self.report("A", "[@a]")
+        self.report("C", "[@c]")
+        index = papers.build_index(self.root)
+        self.assertEqual(len(index["works"]), 2)
+        plan = papers.plan_ratings(index, {"10.1234/x": {"item_id": "i1", "rating": None}}, {})
+        self.assertEqual(plan["set"], [{"item_id": "i1", "doi": "10.1234/x", "rating": 4}])
+        index["works"][0]["usage_rating"], index["works"][1]["usage_rating"] = 2, 5
+        plan = papers.plan_ratings(index, {"10.1234/x": {"item_id": "i1", "rating": None}}, {})
+        self.assertEqual([r["rating"] for r in plan["set"]], [5])
+
+    def test_plan_int_item_id_matches_ledger(self):
+        idx = self.make_index(3, "10.1234/x")
+        plan = papers.plan_ratings(idx, {"10.1234/x": {"item_id": 7, "rating": 2}}, {"7": {"rating": 2, "date": "d"}})
+        self.assertEqual(plan["set"], [{"item_id": "7", "doi": "10.1234/x", "rating": 3}])
+
+    def test_plan_matches_arxiv_doi_and_every_item(self):
+        idx = self.make_index(4, "10.1234/x")
+        idx["works"][0]["ids"]["arxiv"] = ["2401.00001"]
+        plan = papers.plan_ratings(idx, {"10.48550/arXiv.2401.00001": {"item_id": "i1", "rating": None},
+                                         "10.1234/x": {"item_id": "i2", "rating": None}}, {})
+        self.assertEqual(sorted(r["item_id"] for r in plan["set"]), ["i1", "i2"])
+        self.assertFalse(plan["not_in_readcube"])
+
+    def test_record_skips_failed_and_validates(self):
+        n = papers.record_ratings(self.root, [{"item_id": "a", "rating": 3}, {"item_id": "b", "rating": 3, "ok": False},
+                                              {"item_id": "c", "rating": 3, "error": "x"}], "2026-12-02")
+        self.assertEqual(n, 1)
+        ledger = papers.load_ledger(self.root)
+        self.assertEqual(list(ledger), ["a"])
+        for bad in ([{"item_id": "d", "rating": 0}], [{"item_id": "d", "rating": 2.5}], [{"rating": 2}], "x"):
+            with self.assertRaises(papers.RatingsError):
+                papers.record_ratings(self.root, bad, "2026-12-02")
+        self.assertEqual(list(papers.load_ledger(self.root)), ["a"])
+
+    def test_corrupt_ledger_is_refused_not_replaced(self):
+        folder = self.root / "_papers"
+        folder.mkdir()
+        (folder / "readcube_ratings.json").write_text("{broken", encoding="utf-8")
+        with self.assertRaises(papers.RatingsError):
+            papers.record_ratings(self.root, [{"item_id": "a", "rating": 3}], "2026-12-02")
+        self.assertEqual((folder / "readcube_ratings.json").read_text(encoding="utf-8"), "{broken")
+        self.assertEqual([p.name for p in folder.iterdir()], ["readcube_ratings.json"])
+
+    def test_cli_rejects_bad_input_with_exit_2(self):
+        from scholarly_access_agent.cli import main as cli_main
+        import io
+        from contextlib import redirect_stderr
+        bad = self.root / "bad.json"
+        for command, flag, content in [("ratings-record", "--applied", {"a": 1}),
+                                       ("ratings-record", "--applied", [{"rating": 3}]),
+                                       ("ratings-plan", "--current", [1]),
+                                       ("ratings-plan", "--current", {"10.1234/x": {"rating": None}})]:
+            bad.write_text(json.dumps(content), encoding="utf-8")
+            err = io.StringIO()
+            with redirect_stderr(err):
+                code = cli_main(["papers", command, flag, str(bad), "--root", str(self.root)])
+            self.assertEqual(code, 2, content)
+            self.assertIn("refused", err.getvalue())
+        folder = self.root / "_papers"
+        folder.mkdir()
+        (folder / "readcube_ratings.json").write_text("[", encoding="utf-8")
+        bad.write_text("{}", encoding="utf-8")
+        err = io.StringIO()
+        with redirect_stderr(err):
+            code = cli_main(["papers", "ratings-plan", "--current", str(bad), "--root", str(self.root)])
+        self.assertEqual(code, 2)
+
 
 if __name__ == "__main__":
     unittest.main()
