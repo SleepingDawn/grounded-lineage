@@ -1,4 +1,5 @@
 import contextlib
+import hashlib
 import io
 import json
 import tempfile
@@ -252,8 +253,11 @@ class ReuseLintTests(unittest.TestCase):
         base.update(fields)
         return base
 
-    def lint(self, record, topic=Path("nowhere") / "Topic"):
-        return evidence.lint_reuse(record, "x.json", topic)
+    def lint(self, record, topic=None):
+        if topic is not None:
+            return evidence.lint_reuse(record, "x.json", topic)
+        with tempfile.TemporaryDirectory() as tmp:
+            return evidence.lint_reuse(record, "x.json", Path(tmp) / "Topic")
 
     def test_quote_too_long_warns(self):
         long = rec(criteria=locs({"pdf_page": 5, "quote": "a" * 201}))
@@ -285,6 +289,48 @@ class ReuseLintTests(unittest.TestCase):
         self.assertEqual([l["pdf_page"] for l in evidence.fresh_locators(record)], [3])
         self.assertEqual([l["pdf_page"] for l in evidence.copied_locators(record)], [5])
 
+    def test_ceiling_not_bypassed_by_access_floor(self):
+        a = self.reused(source_label="인용 맥락만",
+                        criteria=locs({"pdf_page": 5, "read_mode": "terms", "copied": True}))
+        self.assertIn("reuse_label_above_source", rules(self.lint(a), "error"))
+        b = self.reused(criteria=locs({"section": "2 Methods", "copied": True}))
+        self.assertIn("reuse_label_above_source", rules(self.lint(b), "error"))
+        c = self.reused(source_label="인용 맥락만", criteria=locs({"section": "2 Methods", "copied": True}))
+        self.assertIn("reuse_label_above_source", rules(self.lint(c), "error"))
+
+    def test_ceiling_at_excerpts_label(self):
+        record = self.reused(source_label="발췌 확인",
+                             criteria=locs({"pdf_page": 5, "read_mode": "pages", "copied": True}))
+        self.assertIn("reuse_label_above_source", rules(self.lint(record), "error"))
+        fresh = self.reused(source_label="발췌 확인",
+                            criteria=locs({"pdf_page": 5, "read_mode": "pages", "copied": True},
+                                          {"pdf_page": 6, "read_mode": "pages"}))
+        self.assertNotIn("reuse_label_above_source", rules(self.lint(fresh)))
+        at = self.reused(source_label="발췌 확인", criteria=locs({"pdf_page": 5, "read_mode": "terms", "copied": True}))
+        self.assertNotIn("reuse_label_above_source", rules(self.lint(at)))
+
+    def test_snapshot_label_invalid_is_error(self):
+        for label in (None, "", "nonsense"):
+            record = self.reused(criteria=locs({"pdf_page": 5, "copied": True}))
+            record["reused_from"]["label"] = label
+            self.assertIn("reuse_label_snapshot_invalid", rules(self.lint(record), "error"))
+
+    def test_unnamed_source_warns(self):
+        record = self.reused(source_label="본문 확인")
+        del record["reused_from"]["stem"]
+        self.assertIn("reuse_source_unnamed", rules(self.lint(record), "warning"))
+
+    def test_source_hash_missing_warns(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            src = Path(tmp) / "Src" / "evidence"
+            src.mkdir(parents=True)
+            (src / "p1.json").write_bytes(b"{}")
+            record = self.reused(source_label="본문 확인")
+            del record["reused_from"]["source_sha256"]
+            found = self.lint(record, Path(tmp) / "Topic")
+        self.assertIn("reuse_source_hash_missing", rules(found, "warning"))
+        self.assertNotIn("reuse_source_changed", rules(found))
+
     def test_reuse_source_missing_warns(self):
         with tempfile.TemporaryDirectory() as tmp:
             findings = self.lint(self.reused(source_label="본문 확인"), Path(tmp) / "Topic")
@@ -292,7 +338,6 @@ class ReuseLintTests(unittest.TestCase):
         self.assertEqual(rules(findings, "error"), set())
 
     def test_reuse_source_changed_warns(self):
-        import hashlib
         with tempfile.TemporaryDirectory() as tmp:
             src = Path(tmp) / "Src" / "evidence"
             src.mkdir(parents=True)

@@ -305,20 +305,28 @@ def lint_reuse(record: Any, file: str, topic: Path) -> list[dict[str, str]]:
         return out
 
     ceiling = LABEL_RANK.get(str(origin.get("label") or ""))
-    if ceiling is not None:
+    if ceiling is None:
+        err("reuse_label_snapshot_invalid", f"reused_from.label {origin.get('label')!r} is not one of "
+            f"{', '.join(LABEL_RANK)}: the label ceiling cannot be checked")
+    else:
         label = derive_label(record)["label"]
         if LABEL_RANK[label] > ceiling:
-            fresh = derive_label({**record, "criteria": [{"evidence": fresh_locators(record)}]})["label"]
-            if LABEL_RANK[fresh] < LABEL_RANK[label]:
+            fresh = fresh_locators(record)
+            # access alone gives fulltext a floor, so a rise needs a locator added in this topic
+            if not fresh or LABEL_RANK[derive_label({**record, "criteria": [{"evidence": fresh}]})["label"]]                     < LABEL_RANK[label]:
                 err("reuse_label_above_source", f"label {label} but the source was read as "
                     f"{origin['label']} and no fresh locator supports more")
 
     stem, source_topic = origin.get("stem"), origin.get("topic")
     if not stem or not source_topic:
+        warn("reuse_source_unnamed", "reused_from lacks topic or stem: the source record cannot be checked")
         return out
     source = topic.parent / str(source_topic) / "evidence" / f"{stem}.json"
     if not source.is_file():
         warn("reuse_source_missing", f"source record {source_topic}/evidence/{stem}.json not found")
+    elif not origin.get("source_sha256"):
+        warn("reuse_source_hash_missing", "reused_from.source_sha256 is missing: cannot tell whether the "
+             "source changed")
     elif hashlib.sha256(source.read_bytes()).hexdigest() != origin.get("source_sha256"):
         warn("reuse_source_changed", f"source record {source_topic}/evidence/{stem}.json changed since it "
              "was copied (source_sha256 differs)")
