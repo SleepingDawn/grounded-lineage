@@ -45,6 +45,7 @@ ROLES = {
     "novelty_read": "reader", "feasibility": "judge", "critique": "judge", "report": "writer",
 }
 SHRINK_ORDER = ("figures", "pdf", "cells", "cards", "shortlist", "read", "screened")
+PROTECTABLE = ("read", "pdf", "figures")
 
 
 def ledger_path(root: Path | None = None) -> Path:
@@ -137,17 +138,19 @@ def estimate(playbook: str, counts: dict, topic: dict | None, rows: list[dict]) 
 FLOORS = {"figures": 0, "pdf": 0, "cells": 3, "cards": 3, "shortlist": 2, "read": 5, "screened": 20}
 
 
-def fit(playbook: str, counts: dict | None, topic: dict | None, rows: list[dict], cap: int) -> dict:
+def fit(playbook: str, counts: dict | None, topic: dict | None, rows: list[dict], cap: int,
+        protected: dict[str, int]) -> dict:
     """Shrink in SHRINK_ORDER (figures, PDFs, empty cells checked, cards, shortlist, papers
-    read, screened) down to FLOORS until the estimate fits. Novelty rounds never shrink."""
+    read, screened) while preserving the default and explicitly protected counts."""
     counts = dict(counts) if counts else None
     topic = dict(topic) if topic else None
     for key in SHRINK_ORDER:
         bag = counts if counts is not None and key in counts else topic if topic and key in topic else None
         if bag is None:
             continue
-        while estimate(playbook, counts, topic, rows)["total_tokens"] > cap and bag[key] > FLOORS[key]:
-            bag[key] = max(FLOORS[key], bag[key] - max(1, bag[key] // 5))
+        floor = max(FLOORS[key], protected.get(key, 0))
+        while estimate(playbook, counts, topic, rows)["total_tokens"] > cap and bag[key] > floor:
+            bag[key] = max(floor, bag[key] - max(1, bag[key] // 5))
             if counts is not None:
                 counts["pdf"] = min(counts["pdf"], counts["read"])
                 counts["figures"] = min(counts["figures"], counts["read"])
@@ -156,6 +159,22 @@ def fit(playbook: str, counts: dict | None, topic: dict | None, rows: list[dict]
     result = estimate(playbook, counts, topic, rows)
     return {"counts": counts, "topic": topic, "total_tokens": result["total_tokens"],
             "fits": result["total_tokens"] <= cap}
+
+
+def protected_counts(args: argparse.Namespace, counts: dict | None) -> dict[str, int]:
+    requested = {key: getattr(args, f"protect_{key}") for key in PROTECTABLE
+                 if getattr(args, f"protect_{key}") is not None}
+    if not requested:
+        return {}
+    if counts is None:
+        raise ValueError("protected reading counts require review stages")
+    for key, value in requested.items():
+        if not 0 <= value <= counts[key]:
+            raise ValueError(f"--protect-{key} must be between 0 and the planned {key} count ({counts[key]})")
+    read_floor = max(requested.values())
+    if read_floor > counts["read"]:
+        raise ValueError("protected PDF and figure counts cannot exceed the planned read count")
+    return {**requested, "read": read_floor}
 
 
 def cmd_estimate(a, path: Path) -> dict:
@@ -172,6 +191,7 @@ def cmd_estimate(a, path: Path) -> dict:
         for key in counts:
             if getattr(a, key) is not None:
                 counts[key] = getattr(a, key)
+    protected = protected_counts(a, counts)
     topic = None
     if a.playbook == "topics":
         topic = {k: (getattr(a, k) if getattr(a, k) is not None else v) for k, v in TOPIC_DEFAULTS.items()}
@@ -179,6 +199,8 @@ def cmd_estimate(a, path: Path) -> dict:
             topic["records"] = counts["read"] if counts else 20
     out = {"playbook": a.playbook, "preset": None if a.skip_status else a.preset, "counts": counts,
            "topic": topic, **estimate(a.playbook, counts, topic, rows)}
+    if protected:
+        out["protected_counts"] = protected
     rate = pct_per_mtok(rows)
     if rate is not None and (not math.isfinite(rate) or rate <= 0):
         rate = None
@@ -203,7 +225,7 @@ def cmd_estimate(a, path: Path) -> dict:
         out["cap_tokens"] = cap
         out["fits"] = out["total_tokens"] <= cap
         if not out["fits"]:
-            out["reduced"] = fit(a.playbook, counts, topic, rows, cap)
+            out["reduced"] = fit(a.playbook, counts, topic, rows, cap, protected)
     if unresolved:
         out["unconverted_caps"] = unresolved
         out["cap_note"] = "no calibrated plan-% rate yet; only limits already expressible in tokens were applied"
@@ -251,6 +273,8 @@ def build_parser() -> argparse.ArgumentParser:
                    help="topics only: the review folder already exists, estimate topic stages alone")
     for key in PRESETS["default"]:
         e.add_argument(f"--{key}", type=int, help=f"override the preset's {key} count")
+    for key in PROTECTABLE:
+        e.add_argument(f"--protect-{key}", type=int, help=f"minimum {key} count for required evidence")
     for key in TOPIC_DEFAULTS:
         e.add_argument(f"--{key}", type=int, help=f"topics: {key} (default {TOPIC_DEFAULTS[key]})")
     e.add_argument("--cap-tokens", type=int, help="token cap for the whole run")

@@ -57,6 +57,52 @@ class CostTests(unittest.TestCase):
         self.assertEqual(reduced["counts"]["read"], 22)  # figures/PDFs absorbed the cut
         self.assertLess(reduced["counts"]["figures"] + reduced["counts"]["pdf"], 15)
 
+    def test_cap_keeps_required_pdf_and_figure_when_screening_can_shrink(self):
+        args = ("--ledger", self.ledger, "estimate", "--playbook", "status",
+                "--screened", "40", "--read", "5", "--pdf", "2", "--figures", "1",
+                "--cap-tokens", "145000")
+        _, baseline = run(*args)
+        self.assertTrue(baseline["reduced"]["fits"])
+        self.assertEqual(baseline["reduced"]["counts"]["figures"], 0)
+        code, out = run(*args, "--protect-pdf", "1", "--protect-figures", "1")
+        self.assertEqual(code, 0)
+        self.assertTrue(out["reduced"]["fits"])
+        self.assertEqual(out["protected_counts"], {"read": 1, "pdf": 1, "figures": 1})
+        self.assertEqual(out["reduced"]["counts"]["pdf"], 1)
+        self.assertEqual(out["reduced"]["counts"]["figures"], 1)
+        self.assertLess(out["reduced"]["counts"]["screened"], 40)
+
+    def test_cap_returns_shortfall_without_cutting_protected_evidence(self):
+        code, out = run("--ledger", self.ledger, "estimate", "--playbook", "status",
+                        "--screened", "20", "--read", "6", "--pdf", "2", "--figures", "0",
+                        "--protect-read", "6", "--protect-pdf", "2", "--cap-tokens", "130000")
+        self.assertEqual(code, 0)
+        reduced = out["reduced"]
+        self.assertFalse(reduced["fits"])
+        self.assertEqual(reduced["counts"], {"screened": 20, "read": 6, "pdf": 2, "figures": 0})
+        self.assertGreater(reduced["total_tokens"], out["cap_tokens"])
+        self.assertFalse(Path(self.ledger).exists())
+
+    def test_derived_read_floor_keeps_protected_pdfs_even_under_tight_cap(self):
+        _, out = run("--ledger", self.ledger, "estimate", "--playbook", "status",
+                     "--read", "8", "--pdf", "7", "--protect-pdf", "7", "--cap-tokens", "1")
+        self.assertEqual(out["reduced"]["counts"]["read"], 7)
+        self.assertEqual(out["reduced"]["counts"]["pdf"], 7)
+
+    def test_impossible_protected_counts_are_rejected(self):
+        invalid_inputs = (
+            ("--playbook", "status", "--protect-pdf", "-1"),
+            ("--playbook", "status", "--read", "5", "--protect-read", "6"),
+            ("--playbook", "status", "--read", "5", "--protect-pdf", "6"),
+            ("--playbook", "status", "--pdf", "0", "--protect-pdf", "1"),
+            ("--playbook", "topics", "--skip-status", "--protect-read", "1"),
+        )
+        for args in invalid_inputs:
+            with self.subTest(args=args):
+                code, out = run("--ledger", self.ledger, "estimate", *args)
+                self.assertEqual(code, 1)
+                self.assertFalse(out["ok"])
+
     def test_topics_cap_shrinks_topic_stages_before_reading(self):
         _, base = run("--ledger", self.ledger, "estimate", "--playbook", "topics")
         cap = base["total_tokens"] - 150_000

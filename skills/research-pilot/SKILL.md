@@ -32,6 +32,10 @@ Keep the project and ledger read-only. Skip searches, seed lookup, external acce
 
 For execution, follow the selected playbook. When two readings are plausible and the choice is reversible, pick one and state it briefly before continuing.
 
+## Research priorities
+
+For literature work, rank plans by **factual accuracy and quality of synthesis, then budget, then elapsed time**. Compare cost after establishing comparable evidence and synthesis, and time after cost. Apply the user's cap throughout. Use [references/research-quality.md](references/research-quality.md) to plan decisive evidence, review the synthesis before delivery, and decide what can be reported if scope needs to shrink.
+
 ## Settings
 
 `<research root>/research-pilot.md`, where the research root is `SNU_RESEARCH_ROOT` (default `~/Documents/research`). Create it when the user first answers a settings or profile question at checkpoint ①; until then, defaults apply:
