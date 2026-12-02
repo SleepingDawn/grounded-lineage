@@ -58,7 +58,7 @@ class LineageVizTests(unittest.TestCase):
         self.assertEqual(rec["stem"], "larkin2014")
         self.assertEqual(rec["label"], "본문 확인")             # evidence.derive_label, not typed by hand
         self.assertEqual(rec["access"], "fulltext_pdf")
-        self.assertEqual(rec["crit"][0]["at"], [{"loc": "§II p.2", "m": "pages"}])
+        self.assertEqual(rec["crit"][0]["at"], [{"loc": "§II p.2", "m": "pages", "cp": False}])
         self.assertEqual(rec["res"][0]["v"], "2.1 (1.9–2.3)")
         self.assertEqual(rec["res"][0]["u"], "W/mK")
         self.assertEqual(rec["res"][0]["at"], "§Table II p.9")

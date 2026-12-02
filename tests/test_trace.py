@@ -68,6 +68,15 @@ class CitationRenderTests(unittest.TestCase):
         self.assertTrue(lines[3].startswith("| 2 | Thermal conductivity of glass."))
         self.assertNotIn("<!-- references -->", out)
 
+    def test_references_table_marks_reuse(self):
+        reused = rec(reused_from={"topic": "A", "stem": "x", "read_on": "2026-11-20", "copied_on": "2026-12-01",
+                                  "label": "본문 확인", "via": []})
+        records = {"larkin2014": reused, "kim2025": RECORDS["kim2025"]}
+        out, _ = cite("x [@larkin2014] y [@kim2025].\n\n<!-- references -->\n", records)
+        lines = [ln for ln in out.splitlines() if ln.startswith("| 1 ") or ln.startswith("| 2 ")]
+        self.assertTrue(lines[0].endswith("| 본문 확인 (§IV.A p.9) · 재사용(A) |"))
+        self.assertNotIn("재사용", lines[1])
+
     def test_unknown_key_is_kept_and_warned(self):
         out, warnings = cite("x [@nobody2020] and [@larkin2014#nope].\n")
         self.assertIn("[\\@nobody2020?]", out)
@@ -130,6 +139,29 @@ class TraceTests(unittest.TestCase):
         self.assertEqual(found, [("warning", "number_not_in_record")])
         self.assertIn("1.9 not in larkin2014", result["findings"][0]["message"])
         self.assertEqual(result["sentences"][0]["numbers"][0], {"number": "1.4", "found_in": ["larkin2014"]})
+
+    def test_inherited_criterion_gives_only_its_locator_numbers(self):
+        def make(inherited):
+            crit = {"criterion": "c", "judgment": "met, 77 W/mK", "reason": "the other group got 88 W/mK",
+                    "evidence": [{"pdf_page": 9, "read_mode": "pages", "summary": "Table II lists 2.5 W/mK",
+                                  "quote": "kappa = 3.5 W/mK"}]}
+            if inherited:
+                crit["inherited"] = True
+            return {"x2020": rec(results=[], year=2020, criteria=[crit])}
+        for number, expect in (("77", False), ("88", False), ("2.5", True), ("3.5", True)):
+            found, _ = self.rules(f"We saw {number} W/mK [@x2020].\n", make(True))
+            self.assertEqual(found == [], expect, number)
+        found, _ = self.rules("We saw 77 W/mK [@x2020].\n", make(False))
+        self.assertEqual(found, [])
+
+    def test_reused_criterion_keeps_its_judgment_and_reason_numbers(self):
+        crit = {"criterion": "c", "judgment": "met, 77 W/mK", "reason": "the other group got 88 W/mK",
+                "reused": True,
+                "evidence": [{"pdf_page": 9, "read_mode": "pages", "summary": "Table II lists 2.5 W/mK"}]}
+        records = {"x2020": rec(results=[], year=2020, criteria=[crit])}
+        for number in ("77", "88", "2.5"):
+            found, _ = self.rules(f"We saw {number} W/mK [@x2020].\n", records)
+            self.assertEqual(found, [], number)
 
     def test_number_cited_to_the_wrong_record(self):
         found, _ = self.rules("Martin found 1.40 W/mK [@kim2025].\n")

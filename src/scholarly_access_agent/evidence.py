@@ -16,6 +16,7 @@ Format: skills/snu-library-scholarly-access/references/evidence-format.md.
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import re
 import sys
@@ -42,6 +43,10 @@ LABEL_SECONDARY = "인용 맥락만"
 LABEL_ABSTRACT = "초록만 확인"
 LABEL_NONE = "미확인"
 
+# Read-depth order, lowest first: a reused record may not claim more than its source did.
+LABEL_RANK = {LABEL_NONE: 0, LABEL_ABSTRACT: 1, LABEL_SECONDARY: 2, LABEL_EXCERPTS: 3, LABEL_BODY: 4}
+QUOTE_MAX = 200
+
 GRADES = {"exact": 5, "high": 4, "medium": 3, "low": 2, "none": 1}
 VERDICTS = ("not-novel", "reframe", "provisional", "novel")
 
@@ -59,6 +64,16 @@ def locators(record: dict) -> list[dict]:
         if isinstance(criterion, dict):
             out.extend(e for e in (criterion.get("evidence") or []) if isinstance(e, dict))
     return out
+
+
+def copied_locators(record: dict) -> list[dict]:
+    """Locators copied from another topic's record (`copied: true`)."""
+    return [l for l in locators(record) if l.get("copied")]
+
+
+def fresh_locators(record: dict) -> list[dict]:
+    """Locators added in this topic (not `copied`)."""
+    return [l for l in locators(record) if not l.get("copied")]
 
 
 def _has_page(loc: dict) -> bool:
@@ -254,10 +269,68 @@ def lint_record(record: Any, file: str) -> list[dict[str, str]]:
 
     out.extend(lint_results(record, file))
 
+    long_quotes = [x for x in locs + [r for r in record.get("results") or [] if isinstance(r, dict)]
+                   if len(str(x.get("quote") or "")) > QUOTE_MAX]
+    if long_quotes:
+        warn("quote_too_long", f"{len(long_quotes)} quote(s) longer than {QUOTE_MAX} characters: "
+             "quote the shortest span that carries the point")
+
     venue = record.get("venue_type")
     if venue in PRELIMINARY_VENUES or access in PRELIMINARY_ACCESS:
         why = f"venue_type {venue}" if venue in PRELIMINARY_VENUES else f"access {access}"
         out.append(_finding("info", file, "preliminary_evidence", f"예비 근거 only ({why})"))
+    return out
+
+
+def lint_reuse(record: Any, file: str, topic: Path) -> list[dict[str, str]]:
+    """Rules for records that copy another topic's evidence (`reused_from`, `inherited`/`reused`, `copied`)."""
+    out: list[dict[str, str]] = []
+    if not isinstance(record, dict):
+        return out
+    err = lambda rule, msg: out.append(_finding("error", file, rule, msg))  # noqa: E731
+    warn = lambda rule, msg: out.append(_finding("warning", file, rule, msg))  # noqa: E731
+    origin = record.get("reused_from")
+    origin = origin if isinstance(origin, dict) else None
+    for criterion in record.get("criteria") or []:
+        if not isinstance(criterion, dict) or not (criterion.get("inherited") or criterion.get("reused")):
+            continue
+        name = str(criterion.get("criterion") or "?")
+        if origin is None:
+            err("reuse_mark_without_source", f"criterion {name!r} is marked inherited/reused but the record "
+                "has no reused_from")
+        elif any(isinstance(e, dict) and not e.get("copied") for e in criterion.get("evidence") or []):
+            err("reuse_locator_not_copied", f"criterion {name!r} is marked inherited/reused but a locator "
+                "lacks copied: true")
+    if origin is None:
+        return out
+
+    ceiling = LABEL_RANK.get(str(origin.get("label") or ""))
+    if ceiling is None:
+        err("reuse_label_snapshot_invalid", f"reused_from.label {origin.get('label')!r} is not one of "
+            f"{', '.join(LABEL_RANK)}: the label ceiling cannot be checked")
+    else:
+        label = derive_label(record)["label"]
+        if LABEL_RANK[label] > ceiling:
+            fresh = fresh_locators(record)
+            # access alone gives fulltext a floor, so a rise needs a locator added in this topic
+            fresh_label = derive_label({**record, "criteria": [{"evidence": fresh}]})["label"] if fresh else None
+            if fresh_label is None or LABEL_RANK[fresh_label] < LABEL_RANK[label]:
+                err("reuse_label_above_source", f"label {label} but the source was read as "
+                    f"{origin['label']} and no fresh locator supports more")
+
+    stem, source_topic = origin.get("stem"), origin.get("topic")
+    if not stem or not source_topic:
+        warn("reuse_source_unnamed", "reused_from lacks topic or stem: the source record cannot be checked")
+        return out
+    source = topic.parent / str(source_topic) / "evidence" / f"{stem}.json"
+    if not source.is_file():
+        warn("reuse_source_missing", f"source record {source_topic}/evidence/{stem}.json not found")
+    elif not origin.get("source_sha256"):
+        warn("reuse_source_hash_missing", "reused_from.source_sha256 is missing: cannot tell whether the "
+             "source changed")
+    elif hashlib.sha256(source.read_bytes()).hexdigest() != origin.get("source_sha256"):
+        warn("reuse_source_changed", f"source record {source_topic}/evidence/{stem}.json changed since it "
+             "was copied (source_sha256 differs)")
     return out
 
 
@@ -416,6 +489,7 @@ def lint_folder(path: str | Path) -> dict[str, Any]:
             if kind == "evidence":
                 records += 1
                 findings.extend(lint_record(data, name))
+                findings.extend(lint_reuse(data, name, topic))
                 source = data.get("source_file") if isinstance(data, dict) else None
                 if source and not (topic / str(source)).is_file():
                     findings.append(_finding("warning", name, "source_file_missing",
@@ -437,6 +511,11 @@ def lint_folder(path: str | Path) -> dict[str, Any]:
     }
 
 
+def _origin(data: dict) -> str:
+    source = data.get("reused_from")
+    return f"reused:{source['topic']}" if isinstance(source, dict) and source.get("topic") else "direct"
+
+
 def labels_folder(path: str | Path) -> list[dict[str, Any]]:
     topic, evidence, _ = resolve_folders(path)
     rows = []
@@ -444,10 +523,12 @@ def labels_folder(path: str | Path) -> list[dict[str, Any]]:
         data, problem = _load(file)
         if problem or not isinstance(data, dict):
             rows.append({"file": file.name, "title": "", "label": LABEL_NONE, "locator": "",
-                         "basis": "unreadable record", "venue_type": None, "version": None})
+                         "basis": "unreadable record", "venue_type": None, "version": None,
+                         "origin": "direct"})
             continue
         rows.append({"file": file.name, "title": _short(data.get("title"), 50), **derive_label(data),
-                     "venue_type": data.get("venue_type"), "version": _short(data.get("version"), 40)})
+                     "venue_type": data.get("venue_type"), "version": _short(data.get("version"), 40),
+                     "origin": _origin(data)})
     return rows
 
 
@@ -461,6 +542,18 @@ def _page_text(pdf: Path, pages: list[int], cache: dict[int, str]) -> str:
                 raise ValueError(str(result.get("status") or "unreadable PDF"))
             cache[page] = " ".join(str(p.get("text") or "") for p in result.get("passages") or [])
     return " ".join(cache[p] for p in pages)
+
+
+def _squash(text: str) -> str:
+    text = unicodedata.normalize("NFKC", text).replace("\u00ad", "")
+    text = re.sub(r"-\s*\n\s*", "", text)
+    return " ".join(text.split()).casefold()
+
+
+def quote_found(quote: str, page_text: str) -> bool:
+    """True when `quote` is printed in `page_text` (NFKC, soft hyphens, line-break hyphens, whitespace, case ignored)."""
+    needle = _squash(quote)
+    return bool(needle) and needle in _squash(page_text)
 
 
 def _targets(item: dict, fields: tuple[str, ...]) -> list[tuple[str, float]]:
@@ -534,7 +627,7 @@ def verify_folder(path: str | Path, record: str | None = None, write: bool = Fal
         for kind, item, fields in checks:
             name = str(item.get("id") or "") if kind == "result" else format_locator(item)
             pages = sorted(_pages(item.get("pdf_page")))
-            row = {"record": file.stem, "kind": kind, "id": name, "pages": pages, "values": [], "missing": []}
+            row = {"record": file.stem, "kind": kind, "id": name, "pages": pages, "values": [], "missing": [], "quote": None}
             if not pages:
                 rows.append({**row, "status": "skipped", "reason": "no pdf_page"})
                 continue
@@ -544,6 +637,8 @@ def verify_folder(path: str | Path, record: str | None = None, write: bool = Fal
             except ValueError as exc:
                 rows.append({**row, "status": "error", "reason": str(exc)})
                 continue
+            if item.get("quote"):
+                row["quote"] = "ok" if quote_found(str(item["quote"]), text) else "missing"
             found = _page_numbers(text)
             missing = [w for w, v in targets if not any(values_match(w, v, f) for f in found)]
             row.update(values=[w for w, _ in targets], missing=missing)
@@ -560,7 +655,8 @@ def verify_folder(path: str | Path, record: str | None = None, write: bool = Fal
             file.write_text(json.dumps(data, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
             written.append(file.name)
     counts = {s: sum(1 for r in rows if r["status"] == s) for s in ("ok", "missing", "no_numbers", "skipped", "error")}
-    return {"ok": counts["missing"] == 0 and counts["error"] == 0, "topic": str(topic),
+    counts["quote_missing"] = sum(1 for r in rows if r.get("quote") == "missing")
+    return {"ok": counts["missing"] == 0 and counts["error"] == 0 and counts["quote_missing"] == 0, "topic": str(topic),
             "evidence_folder": str(evidence) if evidence else None, "summary": counts,
             "checks": rows, "notes": notes, "written": written}
 
@@ -620,11 +716,19 @@ def main(argv=None) -> int:
     cov.add_argument("--era-focus", choices=("both", "origin", "current"), default="both",
                      help="the era the question asks about; only switches off the warning for the other era")
     cov.add_argument("--json", action="store_true", help="print JSON")
+    handoff = sub.add_parser("handoff", help="Validate a review and list reusable evidence for the next skill (JSON).")
+    handoff.add_argument("path", help="topic folder")
     a = ap.parse_args(argv)
 
     if not Path(a.path).expanduser().is_dir():
         print(f"not a folder: {a.path}", file=sys.stderr)
         return 2
+    if a.command == "handoff":
+        from .handoff import review_handoff
+
+        result = review_handoff(Path(a.path).expanduser())
+        print(json.dumps(result, ensure_ascii=False, indent=2))
+        return 0 if result["ok"] else 1
     if a.command == "coverage":
         from .coverage import coverage, text
         res = coverage(Path(a.path).expanduser(), a.era_focus)
@@ -666,21 +770,22 @@ def main(argv=None) -> int:
                 print(f"wrote verified_by to {', '.join(result['written'])}")
             s = result["summary"]
             print(f"{s['ok']} ok, {s['missing']} missing, {s['error']} errors, {s['skipped']} skipped, "
-                  f"{s['no_numbers']} locators without numbers")
+                  f"{s['no_numbers']} locators without numbers, {s['quote_missing']} quotes missing")
         return 0 if result["ok"] else 1
 
     rows = labels_folder(a.path)
     if a.json:
         print(json.dumps(rows, ensure_ascii=False, indent=1))
     elif a.markdown:
-        print("| 파일 | 제목 | 확인 수준 | 위치 | venue_type | version |")
-        print("|---|---|---|---|---|---|")
+        print("| 파일 | 제목 | 확인 수준 | 위치 | venue_type | version | origin |")
+        print("|---|---|---|---|---|---|---|")
         for r in rows:
-            print("| " + " | ".join(_cell(r[k]) for k in ("file", "title", "label", "locator", "venue_type", "version"))
+            print("| " + " | ".join(_cell(r[k]) for k in ("file", "title", "label", "locator", "venue_type", "version", "origin"))
                   + " |")
     else:
-        print(_table(["file", "title", "label", "locator", "venue_type", "version"],
-                     ([r["file"], r["title"], r["label"], r["locator"], r["venue_type"] or "-", r["version"]]
+        print(_table(["file", "title", "label", "locator", "venue_type", "version", "origin"],
+                     ([r["file"], r["title"], r["label"], r["locator"], r["venue_type"] or "-", r["version"],
+                       r["origin"]]
                       for r in rows)))
     return 0
 

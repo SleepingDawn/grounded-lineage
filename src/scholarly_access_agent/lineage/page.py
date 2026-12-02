@@ -23,6 +23,7 @@ from pathlib import Path
 
 from ..evidence import (LABEL_ABSTRACT, LABEL_BODY, LABEL_EXCERPTS, LABEL_NONE, LABEL_SECONDARY, derive_label,
                         format_locator)
+from ..handoff import lineage_evidence_problems, rows_for_node
 from ..viz import tokens
 
 LANE_W, X0, BOX_W, BOX_H, STACK, TOP = 132, 58, 120, 38, 46, 74
@@ -357,10 +358,14 @@ def slim_record(rec, stem):
     for c in rec.get("criteria") or []:
         if not isinstance(c, dict):
             continue
-        at = [{"loc": format_locator(e), "m": _text(e.get("read_mode"))}
+        at = [{"loc": format_locator(e), "m": _text(e.get("read_mode")), "cp": e.get("copied") is True}
               for e in c.get("evidence") or [] if isinstance(e, dict)]
-        crit.append({"c": _text(c.get("criterion"), 120), "j": _text(c.get("judgment"), 900),
+        kind = "inherited" if c.get("inherited") is True else "reused" if c.get("reused") is True else ""
+        crit.append({"c": _text(c.get("criterion"), 120), "j": _text(c.get("judgment"), 900), "k": kind,
                      "at": [a for a in at if a["loc"] or a["m"]]})
+    src = rec.get("reused_from")
+    reuse = ({"topic": _text(src.get("topic"), 120), "read_on": _text(src.get("read_on"), 40)}
+             if isinstance(src, dict) else None)
     res = []
     for r in rec.get("results") or []:
         if not isinstance(r, dict):
@@ -374,7 +379,7 @@ def slim_record(rec, stem):
             "venue": _text(rec.get("venue"), 200), "version": _text(rec.get("version"), 160),
             "access": _text(rec.get("access")), "read_via": _text(rec.get("read_via")),
             "venue_type": _text(rec.get("venue_type")), "label": lab["label"], "at": lab["locator"],
-            "basis": lab["basis"], "crit": crit, "res": res}
+            "basis": lab["basis"], "reuse": reuse, "crit": crit, "res": res}
 
 
 def evidence_path(work, stem):
@@ -425,14 +430,15 @@ def node_labels(L, ev=None):
     return out
 
 
-def badge_svg(kind, cx, cy, r=4.5):
+def badge_svg(kind, cx, cy, r=4.5, reused=False):
     """Evidence badge: filled dot (본문), half dot (발췌), dashed ring (인용 맥락), hollow ring (초록)."""
     if not kind:
         return ""
+    rc = " reused" if reused else ""
     if kind == "half":
-        return (f'<circle cx="{cx}" cy="{cy}" r="{r}" class="bdg"/>'
+        return (f'<circle cx="{cx}" cy="{cy}" r="{r}" class="bdg{rc}"/>'
                 f'<path d="M{cx},{cy - r} A{r},{r} 0 0 0 {cx},{cy + r} Z" class="bdg-h"/>')
-    return f'<circle cx="{cx}" cy="{cy}" r="{r}" class="bdg {kind}"/>'
+    return f'<circle cx="{cx}" cy="{cy}" r="{r}" class="bdg {kind}{rc}"/>'
 
 
 def label_counts(labels):
@@ -825,8 +831,11 @@ def svg(L, links, ev=None, footer=True):
             if n.get("design") in DESIGN_KO:
                 marks += (f'<rect x="{x - 5}" y="{y - 6}" width="13" height="12" rx="3" class="dtag" style="stroke:{col}"/>'
                           f'<text x="{x + 1.5}" y="{y}" class="dt">{DESIGN_TAG[n["design"]]}</text>')
-            marks += badge_svg(BADGE.get(lab), x + BOX_W, y)
+            reused = bool(ev and (ev.get(n["id"]) or {}).get("reuse"))
+            marks += badge_svg(BADGE.get(lab), x + BOX_W, y, reused=reused)
         dz = f' data-design="{escape(n["design"])}"' if n.get("design") in DESIGN_KO else ""
+        if not is_event(n) and ev and (ev.get(n["id"]) or {}).get("reuse"):
+            dz += ' data-reused="1"'
         attrs = f'class="{cls}" data-id="{escape(n["id"])}" data-lane="{lane}"{dz} aria-label="{escape(label)}"'
         o.append(f'<g tabindex="0" {attrs} role="button">{inner}{marks}</g>')
     o.append('<g class="yrs">' + "".join(years) + "</g>")
@@ -863,6 +872,8 @@ def node_data(L, links, ev=None):
             d["nolink"] = True
         if n["id"] in ev:
             d["rec"] = ev[n["id"]]
+            if d["rec"].get("reuse"):
+                d["reuse"] = True
         out[n["id"]] = d
     return out
 
@@ -944,10 +955,8 @@ def node_levels(L):
     (or the node id in an optional row field 'node')."""
     out = defaultdict(list)
     for n in L.get("nodes", []):
-        for r in L.get("rows", []):
-            if (r.get("node") == n.get("id") or (n.get("openalex") and r.get("openalex") == n["openalex"])
-                    or (n.get("url") and r.get("url") == n["url"])):
-                out[n["id"]].append(r.get("level"))
+        for r in rows_for_node(L.get("rows", []), n):
+            out[n["id"]].append(r.get("level"))
     return out
 
 
@@ -1676,6 +1685,8 @@ def main(argv=None):
     if L is None:
         sys.exit(f"{work/'lineage.json'} not found")
     errs = validate(L)
+    if not errs:
+        errs = [f"{p['code']}: {p['location']}: {p['message']}" for p in lineage_evidence_problems(L, work)]
     if errs:
         sys.exit("lineage.json problems:\n  - " + "\n  - ".join(errs))
     for w in warnings(L):

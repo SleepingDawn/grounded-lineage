@@ -1,4 +1,5 @@
 import contextlib
+import hashlib
 import io
 import json
 import tempfile
@@ -210,6 +211,20 @@ class FolderAndCliTests(unittest.TestCase):
             self.assertEqual(code, 0)
             self.assertIn("본문 확인", text)
 
+    def test_labels_origin_column(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            self.make_topic(root, bad=False)
+            data = json.loads((root / "evidence" / "good.json").read_text(encoding="utf-8"))
+            data["reused_from"] = {"topic": "A", "stem": "good", "read_on": "2026-11-20",
+                                   "copied_on": "2026-12-01", "label": "본문 확인", "via": []}
+            (root / "evidence" / "copy.json").write_text(json.dumps(data), encoding="utf-8")
+            rows = {r["file"]: r for r in evidence.labels_folder(root)}
+            self.assertEqual(rows["good.json"]["origin"], "direct")
+            self.assertEqual(rows["copy.json"]["origin"], "reused:A")
+            code, text = self.run_cli("labels", str(root), "--markdown")
+            self.assertIn("reused:A", text)
+
 
 class RenderHookTests(unittest.TestCase):
     def fake_render(self, *args, **kwargs):
@@ -243,6 +258,161 @@ class RenderHookTests(unittest.TestCase):
                 result = report.render_report(md, engine="reportlab")
             self.assertTrue(result["ok"])
             self.assertEqual(result["warnings"][-1], "evidence_lint_failed: RuntimeError")
+
+
+class ReuseLintTests(unittest.TestCase):
+    def reused(self, source_label="초록만 확인", sha="0" * 64, **fields):
+        base = rec(reused_from={"topic": "Src", "stem": "p1", "read_on": "2026-01-01", "copied_on": "2026-02-01",
+                                "source_sha256": sha, "label": source_label, "via": "papers reuse"})
+        base.update(fields)
+        return base
+
+    def lint(self, record, topic=None):
+        if topic is not None:
+            return evidence.lint_reuse(record, "x.json", topic)
+        with tempfile.TemporaryDirectory() as tmp:
+            return evidence.lint_reuse(record, "x.json", Path(tmp) / "Topic")
+
+    def test_quote_too_long_warns(self):
+        long = rec(criteria=locs({"pdf_page": 5, "quote": "a" * 201}))
+        self.assertIn("quote_too_long", rules(lint_record(long, "x.json"), "warning"))
+        ok = rec(criteria=locs({"pdf_page": 5, "quote": "a" * evidence.QUOTE_MAX}))
+        self.assertNotIn("quote_too_long", rules(lint_record(ok, "x.json")))
+
+    def test_quote_too_long_in_results_warns(self):
+        record = rec(results=[{"quantity": "q", "value": 1, "unit": "", "pdf_page": 5, "quote": "a" * 201}])
+        self.assertIn("quote_too_long", rules(lint_record(record, "x.json"), "warning"))
+
+    def test_inherited_without_reused_from_is_error(self):
+        record = rec(criteria=[{"criterion": "c", "inherited": True, "evidence": [{"pdf_page": 5, "copied": True}]}])
+        self.assertIn("reuse_mark_without_source", rules(self.lint(record), "error"))
+
+    def test_inherited_locator_must_be_copied(self):
+        record = self.reused(source_label="본문 확인",
+                             criteria=[{"criterion": "c", "inherited": True, "evidence": [{"pdf_page": 5}]}])
+        self.assertIn("reuse_locator_not_copied", rules(self.lint(record), "error"))
+
+    def test_label_ceiling_from_snapshot(self):
+        record = self.reused(criteria=locs({"pdf_page": 5, "read_mode": "pages", "copied": True}))
+        self.assertIn("reuse_label_above_source", rules(self.lint(record), "error"))
+
+    def test_label_rises_with_fresh_locator(self):
+        record = self.reused(criteria=locs({"pdf_page": 5, "read_mode": "pages", "copied": True},
+                                           {"pdf_page": 3, "read_mode": "pages"}))
+        self.assertNotIn("reuse_label_above_source", rules(self.lint(record)))
+        self.assertEqual([l["pdf_page"] for l in evidence.fresh_locators(record)], [3])
+        self.assertEqual([l["pdf_page"] for l in evidence.copied_locators(record)], [5])
+
+    def test_ceiling_not_bypassed_by_access_floor(self):
+        a = self.reused(source_label="인용 맥락만",
+                        criteria=locs({"pdf_page": 5, "read_mode": "terms", "copied": True}))
+        self.assertIn("reuse_label_above_source", rules(self.lint(a), "error"))
+        b = self.reused(criteria=locs({"section": "2 Methods", "copied": True}))
+        self.assertIn("reuse_label_above_source", rules(self.lint(b), "error"))
+        c = self.reused(source_label="인용 맥락만", criteria=locs({"section": "2 Methods", "copied": True}))
+        self.assertIn("reuse_label_above_source", rules(self.lint(c), "error"))
+
+    def test_ceiling_at_excerpts_label(self):
+        record = self.reused(source_label="발췌 확인",
+                             criteria=locs({"pdf_page": 5, "read_mode": "pages", "copied": True}))
+        self.assertIn("reuse_label_above_source", rules(self.lint(record), "error"))
+        fresh = self.reused(source_label="발췌 확인",
+                            criteria=locs({"pdf_page": 5, "read_mode": "pages", "copied": True},
+                                          {"pdf_page": 6, "read_mode": "pages"}))
+        self.assertNotIn("reuse_label_above_source", rules(self.lint(fresh)))
+        at = self.reused(source_label="발췌 확인", criteria=locs({"pdf_page": 5, "read_mode": "terms", "copied": True}))
+        self.assertNotIn("reuse_label_above_source", rules(self.lint(at)))
+
+    def test_snapshot_label_invalid_is_error(self):
+        for label in (None, "", "nonsense"):
+            record = self.reused(criteria=locs({"pdf_page": 5, "copied": True}))
+            record["reused_from"]["label"] = label
+            self.assertIn("reuse_label_snapshot_invalid", rules(self.lint(record), "error"))
+
+    def test_unnamed_source_warns(self):
+        record = self.reused(source_label="본문 확인")
+        del record["reused_from"]["stem"]
+        self.assertIn("reuse_source_unnamed", rules(self.lint(record), "warning"))
+
+    def test_source_hash_missing_warns(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            src = Path(tmp) / "Src" / "evidence"
+            src.mkdir(parents=True)
+            (src / "p1.json").write_bytes(b"{}")
+            record = self.reused(source_label="본문 확인")
+            del record["reused_from"]["source_sha256"]
+            found = self.lint(record, Path(tmp) / "Topic")
+        self.assertIn("reuse_source_hash_missing", rules(found, "warning"))
+        self.assertNotIn("reuse_source_changed", rules(found))
+
+    def test_reuse_source_missing_warns(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            findings = self.lint(self.reused(source_label="본문 확인"), Path(tmp) / "Topic")
+        self.assertIn("reuse_source_missing", rules(findings, "warning"))
+        self.assertEqual(rules(findings, "error"), set())
+
+    def test_reuse_source_changed_warns(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            src = Path(tmp) / "Src" / "evidence"
+            src.mkdir(parents=True)
+            data = b'{"paper_id": "x"}'
+            (src / "p1.json").write_bytes(data)
+            topic = Path(tmp) / "Topic"
+            same = self.lint(self.reused(source_label="본문 확인", sha=hashlib.sha256(data).hexdigest()), topic)
+            diff = self.lint(self.reused(source_label="본문 확인"), topic)
+        self.assertNotIn("reuse_source_changed", rules(same))
+        self.assertIn("reuse_source_changed", rules(diff, "warning"))
+
+    def test_existing_records_unchanged(self):
+        self.assertEqual(lint_record(rec(), "x.json"), [])
+        self.assertEqual(self.lint(rec()), [])
+
+    def test_lint_folder_runs_reuse_rules(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            topic = Path(tmp) / "Topic"
+            (topic / "evidence").mkdir(parents=True)
+            record = self.reused(criteria=locs({"pdf_page": 5, "read_mode": "pages", "copied": True}))
+            (topic / "evidence" / "a.json").write_text(json.dumps(record), encoding="utf-8")
+            found = rules(lint_folder(topic)["findings"])
+        self.assertTrue({"reuse_label_above_source", "reuse_source_missing"} <= found)
+
+
+class QuoteAnchorTests(unittest.TestCase):
+    def test_quote_found_normalizes(self):
+        page = "… thermal conductivity of 2.1 W/mK …"
+        self.assertTrue(evidence.quote_found("thermal con-\nductivity of 2.1 W/mK", page))
+        self.assertTrue(evidence.quote_found("figure of merit", "The \ufb01gure of  merit"))
+        self.assertTrue(evidence.quote_found("soft\u00adhyphen", "SOFTHYPHEN"))
+
+    def test_quote_found_rejects_absent(self):
+        self.assertFalse(evidence.quote_found("glass transition at 500 K", "thermal conductivity of 2.1 W/mK"))
+        self.assertFalse(evidence.quote_found("", "anything"))
+
+    def test_verify_reports_quote_status(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / "evidence").mkdir()
+            (root / "pdfs").mkdir()
+            (root / "pdfs" / "p.pdf").write_bytes(b"%PDF")
+            record = rec(source_file="pdfs/p.pdf", criteria=locs(
+                {"pdf_page": 1, "section": "A", "summary": "s", "quote": "thermal con-\nductivity of 2.1"},
+                {"pdf_page": 1, "section": "B", "summary": "s", "quote": "never printed here"},
+                {"pdf_page": 1, "section": "C", "summary": "s"}))
+            record["results"] = [{"id": "k", "quantity": "kappa", "value": 2.1, "unit": "W/mK", "pdf_page": 1,
+                                  "quote": "kappa = 2.1"}]
+            (root / "evidence" / "p.json").write_text(json.dumps(record), encoding="utf-8")
+            page = "The thermal conductivity of 2.1 W/mK; kappa = 2.1 here."
+            with mock.patch.object(evidence, "_page_text", return_value=page):
+                result = evidence.verify_folder(root)
+            quotes = {(r["kind"], r["id"]): r["quote"] for r in result["checks"]}
+            self.assertEqual(quotes[("result", "k")], "ok")
+            self.assertEqual(quotes[("locator", "§A p.1")], "ok")
+            self.assertEqual(quotes[("locator", "§B p.1")], "missing")
+            self.assertIsNone(quotes[("locator", "§C p.1")])
+            self.assertEqual(result["summary"]["quote_missing"], 1)
+            self.assertFalse(result["ok"])
+            with mock.patch.object(evidence, "_page_text", return_value=page + " never printed here"):
+                self.assertTrue(evidence.verify_folder(root)["ok"])
 
 
 if __name__ == "__main__":

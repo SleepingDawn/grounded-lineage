@@ -279,6 +279,9 @@ def references_table(order: dict[str, int], records: dict[str, dict]) -> str:
             parts.append(f"[doi:{_cell(doi)}](https://doi.org/{doi})")
         label = ev.derive_label(record)
         basis = label["label"] + (f" ({label['locator']})" if label["locator"] else "")
+        source = record.get("reused_from")
+        if isinstance(source, dict) and source.get("topic"):
+            basis += f" · 재사용({source['topic']})"
         rows.append(f"| {number} | {'. '.join(parts)} | {_cell(record.get('version') or '-')} | {_cell(basis)} |")
     if len(rows) == 2:
         rows.append("| - | (인용된 문헌 없음) | - | - |")
@@ -392,8 +395,11 @@ def record_numbers(record: dict) -> list[float]:
             texts.extend(_texts(res.get(field)))
     for criterion in record.get("criteria") or []:
         if isinstance(criterion, dict):
-            texts.extend(_texts(criterion.get("judgment")))
-            texts.extend(_texts(criterion.get("reason")))
+            if not criterion.get("inherited"):
+                # an inherited criterion keeps only its locators' facts: the source's judgment is not ours;
+                # a reused one is this session's own adopted judgment (spec §5.5), so its text stays usable
+                texts.extend(_texts(criterion.get("judgment")))
+                texts.extend(_texts(criterion.get("reason")))
             for loc in criterion.get("evidence") or []:
                 if isinstance(loc, dict):
                     for field in ("summary", "quote"):
@@ -567,7 +573,8 @@ def trace_text(text: str, records: dict[str, dict]) -> dict[str, Any]:
             "summary": {"cited_sentences": len(rows), "errors": counts["error"], "warnings": counts["warning"]}}
 
 
-def trace_report(markdown_path: str | Path, evidence_dir: str | Path | None = None) -> dict[str, Any]:
+def trace_report(markdown_path: str | Path, evidence_dir: str | Path | None = None,
+                 *, require_evidence_keys: bool = False) -> dict[str, Any]:
     path = Path(markdown_path).expanduser().resolve()
     if evidence_dir is None:
         topic = find_topic(path)
@@ -582,8 +589,17 @@ def trace_report(markdown_path: str | Path, evidence_dir: str | Path | None = No
     # Markdown structure: tables, lists, headings or quotes Pandoc would print as text
     from scholarly_access_agent.mdlint import lint_markdown
     markdown = lint_markdown(text)
-    if figures or markdown:
-        result["findings"] = sorted(result["findings"] + figures + markdown, key=lambda f: f["line"])
+    unbound = []
+    if require_evidence_keys:
+        for number, line, kind in _lines(text):
+            if kind != "text" or re.match(r"^\s*\[\d+\]:", line):
+                continue
+            prose = re.sub(r"(`+).*?\1", "", line)
+            if re.search(r"(?<![!\\])\[\d+(?:\s*[,–-]\s*\d+)*\](?![\[(])", prose):
+                unbound.append(_finding("error", number, "numbered_citation",
+                                        "use a stable evidence citation such as [@key]", line.strip()))
+    if figures or markdown or unbound:
+        result["findings"] = sorted(result["findings"] + figures + markdown + unbound, key=lambda f: f["line"])
         for level in ("error", "warning"):
             result["summary"][level + "s"] = sum(1 for f in result["findings"] if f["level"] == level)
         result["ok"] = result["summary"]["errors"] == 0
@@ -693,6 +709,7 @@ def main(argv=None) -> int:
     tr.add_argument("path", help="report Markdown file")
     tr.add_argument("--evidence", help="evidence folder (default: evidence/ next to the report or its parent)")
     tr.add_argument("--json", action="store_true", help="print JSON")
+    tr.add_argument("--require-evidence-keys", action="store_true", help="reject bare numbered citations")
     co = sub.add_parser("combine", help="Merge a topic folder's reports (README.md, ideas/README.md, "
                                         "ideas/novelty-*.md, ideas/calc-*.md) into <Topic>.md; "
                                         "--render makes the one HTML page.")
@@ -721,7 +738,7 @@ def main(argv=None) -> int:
     if not path.is_file():
         print(f"not a file: {a.path}", file=sys.stderr)
         return 2
-    result = trace_report(path, a.evidence)
+    result = trace_report(path, a.evidence, require_evidence_keys=a.require_evidence_keys)
     if a.json:
         print(json.dumps(result, ensure_ascii=False, indent=1))
     else:

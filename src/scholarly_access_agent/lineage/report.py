@@ -343,6 +343,8 @@ def render_figure(L, links: Links, out_png: Path, scale: float = 2.0, ev=None) -
 
 
 def main(argv=None) -> int:
+    from ..handoff import lineage_evidence_problems
+
     ap = argparse.ArgumentParser(prog="lineage report-section")
     ap.add_argument("work_dir")
     ap.add_argument("--report-dir", help="default: the work folder itself (topic folder layout)")
@@ -358,6 +360,8 @@ def main(argv=None) -> int:
         print(f"{work / 'lineage.json'} not found", file=sys.stderr)
         return 1
     errs = validate(L)
+    if not errs:
+        errs = [f"{p['code']}: {p['location']}: {p['message']}" for p in lineage_evidence_problems(L, work)]
     if errs:
         print("lineage.json problems:\n  - " + "\n  - ".join(errs), file=sys.stderr)
         return 1
