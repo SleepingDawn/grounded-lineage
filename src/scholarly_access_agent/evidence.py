@@ -536,6 +536,18 @@ def _page_text(pdf: Path, pages: list[int], cache: dict[int, str]) -> str:
     return " ".join(cache[p] for p in pages)
 
 
+def _squash(text: str) -> str:
+    text = unicodedata.normalize("NFKC", text).replace("\u00ad", "")
+    text = re.sub(r"-\s*\n\s*", "", text)
+    return " ".join(text.split()).casefold()
+
+
+def quote_found(quote: str, page_text: str) -> bool:
+    """True when `quote` is printed in `page_text` (NFKC, soft hyphens, line-break hyphens, whitespace, case ignored)."""
+    needle = _squash(quote)
+    return bool(needle) and needle in _squash(page_text)
+
+
 def _targets(item: dict, fields: tuple[str, ...]) -> list[tuple[str, float]]:
     from scholarly_access_agent.trace import _prose, number_tokens
 
@@ -607,7 +619,7 @@ def verify_folder(path: str | Path, record: str | None = None, write: bool = Fal
         for kind, item, fields in checks:
             name = str(item.get("id") or "") if kind == "result" else format_locator(item)
             pages = sorted(_pages(item.get("pdf_page")))
-            row = {"record": file.stem, "kind": kind, "id": name, "pages": pages, "values": [], "missing": []}
+            row = {"record": file.stem, "kind": kind, "id": name, "pages": pages, "values": [], "missing": [], "quote": None}
             if not pages:
                 rows.append({**row, "status": "skipped", "reason": "no pdf_page"})
                 continue
@@ -617,6 +629,8 @@ def verify_folder(path: str | Path, record: str | None = None, write: bool = Fal
             except ValueError as exc:
                 rows.append({**row, "status": "error", "reason": str(exc)})
                 continue
+            if item.get("quote"):
+                row["quote"] = "ok" if quote_found(str(item["quote"]), text) else "missing"
             found = _page_numbers(text)
             missing = [w for w, v in targets if not any(values_match(w, v, f) for f in found)]
             row.update(values=[w for w, _ in targets], missing=missing)
@@ -633,7 +647,8 @@ def verify_folder(path: str | Path, record: str | None = None, write: bool = Fal
             file.write_text(json.dumps(data, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
             written.append(file.name)
     counts = {s: sum(1 for r in rows if r["status"] == s) for s in ("ok", "missing", "no_numbers", "skipped", "error")}
-    return {"ok": counts["missing"] == 0 and counts["error"] == 0, "topic": str(topic),
+    counts["quote_missing"] = sum(1 for r in rows if r.get("quote") == "missing")
+    return {"ok": counts["missing"] == 0 and counts["error"] == 0 and counts["quote_missing"] == 0, "topic": str(topic),
             "evidence_folder": str(evidence) if evidence else None, "summary": counts,
             "checks": rows, "notes": notes, "written": written}
 
@@ -747,7 +762,7 @@ def main(argv=None) -> int:
                 print(f"wrote verified_by to {', '.join(result['written'])}")
             s = result["summary"]
             print(f"{s['ok']} ok, {s['missing']} missing, {s['error']} errors, {s['skipped']} skipped, "
-                  f"{s['no_numbers']} locators without numbers")
+                  f"{s['no_numbers']} locators without numbers, {s['quote_missing']} quotes missing")
         return 0 if result["ok"] else 1
 
     rows = labels_folder(a.path)

@@ -363,5 +363,43 @@ class ReuseLintTests(unittest.TestCase):
         self.assertTrue({"reuse_label_above_source", "reuse_source_missing"} <= found)
 
 
+class QuoteAnchorTests(unittest.TestCase):
+    def test_quote_found_normalizes(self):
+        page = "… thermal conductivity of 2.1 W/mK …"
+        self.assertTrue(evidence.quote_found("thermal con-\nductivity of 2.1 W/mK", page))
+        self.assertTrue(evidence.quote_found("figure of merit", "The \ufb01gure of  merit"))
+        self.assertTrue(evidence.quote_found("soft\u00adhyphen", "SOFTHYPHEN"))
+
+    def test_quote_found_rejects_absent(self):
+        self.assertFalse(evidence.quote_found("glass transition at 500 K", "thermal conductivity of 2.1 W/mK"))
+        self.assertFalse(evidence.quote_found("", "anything"))
+
+    def test_verify_reports_quote_status(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / "evidence").mkdir()
+            (root / "pdfs").mkdir()
+            (root / "pdfs" / "p.pdf").write_bytes(b"%PDF")
+            record = rec(source_file="pdfs/p.pdf", criteria=locs(
+                {"pdf_page": 1, "section": "A", "summary": "s", "quote": "thermal con-\nductivity of 2.1"},
+                {"pdf_page": 1, "section": "B", "summary": "s", "quote": "never printed here"},
+                {"pdf_page": 1, "section": "C", "summary": "s"}))
+            record["results"] = [{"id": "k", "quantity": "kappa", "value": 2.1, "unit": "W/mK", "pdf_page": 1,
+                                  "quote": "kappa = 2.1"}]
+            (root / "evidence" / "p.json").write_text(json.dumps(record), encoding="utf-8")
+            page = "The thermal conductivity of 2.1 W/mK; kappa = 2.1 here."
+            with mock.patch.object(evidence, "_page_text", return_value=page):
+                result = evidence.verify_folder(root)
+            quotes = {(r["kind"], r["id"]): r["quote"] for r in result["checks"]}
+            self.assertEqual(quotes[("result", "k")], "ok")
+            self.assertEqual(quotes[("locator", "§A p.1")], "ok")
+            self.assertEqual(quotes[("locator", "§B p.1")], "missing")
+            self.assertIsNone(quotes[("locator", "§C p.1")])
+            self.assertEqual(result["summary"]["quote_missing"], 1)
+            self.assertFalse(result["ok"])
+            with mock.patch.object(evidence, "_page_text", return_value=page + " never printed here"):
+                self.assertTrue(evidence.verify_folder(root)["ok"])
+
+
 if __name__ == "__main__":
     unittest.main()
