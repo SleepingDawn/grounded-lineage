@@ -395,8 +395,9 @@ def record_numbers(record: dict) -> list[float]:
             texts.extend(_texts(res.get(field)))
     for criterion in record.get("criteria") or []:
         if isinstance(criterion, dict):
-            if not (criterion.get("inherited") or criterion.get("reused")):
-                # a reused criterion keeps only its locators' facts: the source's judgment is not ours
+            if not criterion.get("inherited"):
+                # an inherited criterion keeps only its locators' facts: the source's judgment is not ours;
+                # a reused one is this session's own adopted judgment (spec §5.5), so its text stays usable
                 texts.extend(_texts(criterion.get("judgment")))
                 texts.extend(_texts(criterion.get("reason")))
             for loc in criterion.get("evidence") or []:

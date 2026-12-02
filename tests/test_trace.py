@@ -154,6 +154,15 @@ class TraceTests(unittest.TestCase):
         found, _ = self.rules("We saw 77 W/mK [@x2020].\n", make(False))
         self.assertEqual(found, [])
 
+    def test_reused_criterion_keeps_its_judgment_and_reason_numbers(self):
+        crit = {"criterion": "c", "judgment": "met, 77 W/mK", "reason": "the other group got 88 W/mK",
+                "reused": True,
+                "evidence": [{"pdf_page": 9, "read_mode": "pages", "summary": "Table II lists 2.5 W/mK"}]}
+        records = {"x2020": rec(results=[], year=2020, criteria=[crit])}
+        for number in ("77", "88", "2.5"):
+            found, _ = self.rules(f"We saw {number} W/mK [@x2020].\n", records)
+            self.assertEqual(found, [], number)
+
     def test_number_cited_to_the_wrong_record(self):
         found, _ = self.rules("Martin found 1.40 W/mK [@kim2025].\n")
         self.assertEqual(found, [("warning", "number_not_in_record")])
