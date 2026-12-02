@@ -1,4 +1,4 @@
-From d7b489fe962c7ce0a9ab94925e553e3b99a68495 Mon Sep 17 00:00:00 2001
+From f7a0d0e82811dfd503db5273f6dfc77203bd37bd Mon Sep 17 00:00:00 2001
 From: grounded-lineage <noreply@example.invalid>
 Date: Wed, 2 Dec 2026 15:07:34 +0900
 Subject: [PATCH] feat: set_rating (user_data.rating, 1-5) tool, client method
@@ -13,14 +13,14 @@ unchanged in a named test collection (dry-run unless --execute).
 ---
  README.md                      |   1 +
  docs/api-table.md              |   1 +
- readcube_client/client.py      |  11 +++
- readcube_client/endpoints.json |  16 ++++
- readcube_mcp/server.py         |  17 ++++
- scripts/verify_rating.py       | 166 +++++++++++++++++++++++++++++++++
- tests/test_client.py           |  64 +++++++++++++
- tests/test_mcp.py              |  28 +++++-
- tests/test_verify_rating.py    | 108 +++++++++++++++++++++
- 9 files changed, 411 insertions(+), 1 deletion(-)
+ readcube_client/client.py      |  11 ++
+ readcube_client/endpoints.json |  16 +++
+ readcube_mcp/server.py         |  17 +++
+ scripts/verify_rating.py       | 188 +++++++++++++++++++++++++++++++++
+ tests/test_client.py           |  64 +++++++++++
+ tests/test_mcp.py              |  28 ++++-
+ tests/test_verify_rating.py    | 144 +++++++++++++++++++++++++
+ 9 files changed, 469 insertions(+), 1 deletion(-)
  create mode 100644 scripts/verify_rating.py
  create mode 100644 tests/test_verify_rating.py
 
@@ -98,7 +98,7 @@ index 9fe1206..3190d01 100644
      "method": "POST",
      "host": "sync",
 diff --git a/readcube_mcp/server.py b/readcube_mcp/server.py
-index f1e2ffc..ef43232 100644
+index f1e2ffc..74af211 100644
 --- a/readcube_mcp/server.py
 +++ b/readcube_mcp/server.py
 @@ -739,6 +739,23 @@ def create_server(
@@ -109,7 +109,7 @@ index f1e2ffc..ef43232 100644
 +    def readcube_set_rating(
 +        collection_id: str,
 +        item_id: str,
-+        rating: Annotated[int, Field(ge=1, le=5)],
++        rating: Annotated[int, Field(strict=True, ge=1, le=5)],
 +        authorized: bool = False,
 +        dry_run: bool = False,
 +    ) -> dict[str, Any]:
@@ -127,16 +127,19 @@ index f1e2ffc..ef43232 100644
          collection_id: str,
 diff --git a/scripts/verify_rating.py b/scripts/verify_rating.py
 new file mode 100644
-index 0000000..e4b79e8
+index 0000000..1576339
 --- /dev/null
 +++ b/scripts/verify_rating.py
-@@ -0,0 +1,166 @@
+@@ -0,0 +1,188 @@
 +#!/usr/bin/env python3
 +"""Opt-in live check of set_rating. Writes are scoped to one explicitly named test collection.
 +
 +Dry-run (the default) sends no request. With --execute it creates one synthetic item in the
-+named test collection, gives it a note, sets a rating, reads the item back independently and
-+confirms both the rating and that the note (and every other user_data field) is unchanged.
++named test collection, gives it a note (set_notes) and a tag (add_tags), sets a rating, reads
++the item back independently and confirms the rating, that the note and the tag survived, and
++that every other user_data field is unchanged. Notes and tags are written through their own
++endpoints, so both must survive for the PATCH to count as a merge. Color and flag are not
++seeded: no verified write path exists for them.
 +Nothing is deleted; empty the test collection with the installer's cleanup.
 +"""
 +
@@ -156,6 +159,7 @@ index 0000000..e4b79e8
 +from readcube_client.research import ResearchClient
 +
 +RATING = 3
++TAG = "rating-check"
 +
 +
 +def verify(args):
@@ -180,8 +184,9 @@ index 0000000..e4b79e8
 +        "operations": [
 +            "create_synthetic_item",
 +            "set_notes",
++            "add_tag",
 +            f"set_rating_{RATING}",
-+            "independent_readback_rating_and_notes_unchanged",
++            "independent_readback_rating_set_notes_and_tag_unchanged",
 +        ],
 +        "no_deletion": True,
 +        "no_external_invites": True,
@@ -244,6 +249,11 @@ index 0000000..e4b79e8
 +            lambda: client.get_item(collection_id, item_id)["user_data"].get("notes") == notes
 +        ):
 +            raise ProtocolError("set_rating: note was not readable before the rating write")
++        client.add_tags(collection_id, item_id, [TAG], **writes)
++        if not await_readback(
++            lambda: TAG in client.get_item(collection_id, item_id)["user_data"].get("tags", [])
++        ):
++            raise ProtocolError("set_rating: tag was not readable before the rating write")
 +        before = dict(client.get_item(collection_id, item_id)["user_data"])
 +        before.pop("rating", None)
 +
@@ -260,17 +270,29 @@ index 0000000..e4b79e8
 +        rest = {key: value for key, value in after.items() if key != "rating"}
 +        if after.get("rating") != RATING or type(after.get("rating")) is not int:
 +            raise ProtocolError("set_rating: stored rating is not the integer written")
-+        if after.get("notes") != notes or rest != before:
-+            raise ProtocolError("set_rating: other user_data fields changed (not a merge)")
++        changed = sorted(
++            key
++            for key in set(before) | set(rest)
++            if key not in rest or key not in before or rest[key] != before[key]
++        )
++        if after.get("notes") != notes:
++            changed = sorted({*changed, "notes"})
++        if TAG not in (after.get("tags") or []):
++            changed = sorted({*changed, "tags"})
++        if changed:
++            raise ProtocolError(
++                "set_rating: user_data keys changed by the rating write (not a merge): "
++                + ", ".join(changed)
++            )
 +        client.record_verified(
 +            "set_rating",
 +            semantic_check=True,
 +            detail=(
 +                f"PATCH {{item:{{user_data:{{rating:{RATING}}}}}}} persisted in independent GET; "
-+                "notes and other user_data fields unchanged (merge semantics)"
++                "note, tag and other user_data fields unchanged (merge semantics)"
 +            ),
 +        )
-+        report("set_rating", "VERIFIED", check="rating read back, notes unchanged")
++        report("set_rating", "VERIFIED", check="rating read back; note and tag unchanged")
 +        evidence["audit"] = client.audit
 +        evidence["capabilities"] = client.capabilities()
 +        private_json_write(output, evidence)
@@ -370,7 +392,7 @@ index 387b0d1..7a8e3d9 100644
 +            authorization=WriteAuthorization(collection_id="library", authorized=True),
 +        )
 diff --git a/tests/test_mcp.py b/tests/test_mcp.py
-index eb1cc0c..5e8101c 100644
+index eb1cc0c..9c82955 100644
 --- a/tests/test_mcp.py
 +++ b/tests/test_mcp.py
 @@ -16,7 +16,7 @@ def test_mcp_contract_and_unverified_dryrun(make_client):
@@ -402,7 +424,7 @@ index eb1cc0c..5e8101c 100644
 +        plan = result.structured_content
 +        assert plan["dry_run"] is True and plan["method"] == "PATCH"
 +        assert plan["body"] == {"item": {"user_data": {"rating": 4}}}
-+        for bad in (0, 6):
++        for bad in (0, 6, True, False, 3.0, "3", None):
 +            with pytest.raises(ToolError):
 +                await server.call_tool(
 +                    "readcube_set_rating",
@@ -417,10 +439,10 @@ index eb1cc0c..5e8101c 100644
      server = create_server(lambda: client)
 diff --git a/tests/test_verify_rating.py b/tests/test_verify_rating.py
 new file mode 100644
-index 0000000..937e6d7
+index 0000000..46730a1
 --- /dev/null
 +++ b/tests/test_verify_rating.py
-@@ -0,0 +1,108 @@
+@@ -0,0 +1,144 @@
 +import importlib.util
 +import json
 +import sys
@@ -443,10 +465,12 @@ index 0000000..937e6d7
 +
 +
 +class FakeServer:
-+    """In-memory collection; merge=True mimics PATCH merging user_data, False replaces it."""
++    """In-memory collection. PATCH of user_data is handled by `mode`:
++    merge (keep everything), replace (user_data becomes the patch), drop_tags (keep notes, drop tags).
++    """
 +
-+    def __init__(self, merge=True):
-+        self.merge = merge
++    def __init__(self, merge=True, mode=None):
++        self.mode = mode or ("merge" if merge else "replace")
 +        self.items = {}
 +        self.requests = []
 +
@@ -463,9 +487,19 @@ index 0000000..937e6d7
 +        item = self.items["i1"]
 +        if path.endswith("/set_notes"):
 +            item["user_data"]["notes"] = body["notes"]
++        elif path.endswith("/add_tags"):
++            item["user_data"]["tags"] = sorted({*item["user_data"].get("tags", []), *body["tags"]})
 +        elif request.method == "PATCH":
 +            patch = body["item"]["user_data"]
-+            item["user_data"] = {**item["user_data"], **patch} if self.merge else dict(patch)
++            if self.mode == "merge":
++                item["user_data"] = {**item["user_data"], **patch}
++            elif self.mode == "drop_tags":
++                item["user_data"] = {
++                    **{k: v for k, v in item["user_data"].items() if k != "tags"},
++                    **patch,
++                }
++            else:
++                item["user_data"] = dict(patch)
 +        return httpx.Response(200, json={"item": item})
 +
 +
@@ -518,7 +552,9 @@ index 0000000..937e6d7
 +    )
 +    assert code == 0
 +    assert records["set_rating"]["status"] == "VERIFIED" and records["set_rating"]["semantic_check"]
-+    assert server.items["i1"]["user_data"]["rating"] == 3
++    data = server.items["i1"]["user_data"]
++    assert data["rating"] == 3 and data["tags"] == ["rating-check"] and data["notes"]
++    assert any(path.endswith("/add_tags") for _, path in server.requests)
 +    assert not any(method == "DELETE" for method, _ in server.requests)
 +
 +
@@ -529,6 +565,28 @@ index 0000000..937e6d7
 +        "--execute", "--authorized-test-collection", "T",
 +    )
 +    assert code == 1 and "set_rating" not in records
++
++
++def test_execute_dropping_tags_but_keeping_notes_does_not_stamp(tmp_path, monkeypatch, capsys):
++    server = FakeServer(mode="drop_tags")
++    code, records = run(
++        load_script(), tmp_path, monkeypatch, server,
++        "--execute", "--authorized-test-collection", "T",
++    )
++    assert code == 1 and "set_rating" not in records
++    assert server.items["i1"]["user_data"]["notes"]  # notes alone would have passed
++    error = capsys.readouterr().err
++    assert "not a merge" in error and "tags" in error and "notes" not in error.split(":")[-1]
++
++
++def test_execute_replacing_user_data_names_the_lost_keys(tmp_path, monkeypatch, capsys):
++    code, records = run(
++        load_script(), tmp_path, monkeypatch, FakeServer(merge=False),
++        "--execute", "--authorized-test-collection", "T",
++    )
++    assert code == 1 and "set_rating" not in records
++    error = capsys.readouterr().err
++    assert "notes" in error and "tags" in error
 -- 
 2.55.0.windows.5
 
