@@ -35,6 +35,11 @@ READCUBE_URL = "https://github.com/Zhilin0001/readcube-mcp.git"
 READCUBE_REF = "c8011208a2833836ba2a710b073c6edbbe2605e9"
 PROBE_URL = "https://www.nature.com/articles/s43588-023-00561-9"
 READCUBE_NEEDED = ("list_collections", "import_identifier", "create_list", "add_to_list")
+# Optional: ReadCube filing works without it (usage ratings are only skipped).
+READCUBE_OPTIONAL = ("set_rating",)
+# Patches for the pinned readcube-mcp revision, applied in name order after checkout.
+PATCH_DIR = REPO / "patches" / "readcube-mcp"
+PATCH_FAILED: list[str] = []
 STATUS: dict[str, str] = {}
 
 
@@ -225,6 +230,42 @@ def setup_quarto(args) -> str | None:
     return quarto
 
 
+def _git_apply(args) -> list:
+    return ["git", "apply", "--whitespace=nowarn", *args]
+
+
+def revert_readcube_patches(rc: Path) -> None:
+    """Take our patches off before --update checks out another revision (reverse order)."""
+    for patch in sorted(PATCH_DIR.glob("*.patch"), reverse=True):
+        if quiet_ok(_git_apply(["--reverse", "--check", patch]), cwd=rc):
+            run(_git_apply(["--reverse", patch]), cwd=rc, check=False)
+
+
+def apply_readcube_patches(rc: Path) -> None:
+    """Apply patches/readcube-mcp/*.patch in name order; a failing patch only warns."""
+    PATCH_FAILED.clear()
+    for patch in sorted(PATCH_DIR.glob("*.patch")):
+        if quiet_ok(_git_apply(["--reverse", "--check", patch]), cwd=rc):
+            skip(f"Patch already applied: {patch.name}")
+        elif (quiet_ok(_git_apply(["--check", patch]), cwd=rc)
+              and run(_git_apply([patch]), cwd=rc, check=False).returncode == 0):
+            ok(f"Applied readcube-mcp patch {patch.name}")
+        else:
+            PATCH_FAILED.append(patch.name)
+            warn(f"readcube-mcp patch {patch.name} does not apply to this checkout; "
+                 "its feature is unavailable (ReadCube filing is unaffected).")
+    if PATCH_FAILED:
+        set_readcube_status("")
+
+
+def set_readcube_status(value: str) -> None:
+    """STATUS['readcube'], with any failed patch appended so the summary still shows it."""
+    parts = [value] if value else []
+    if PATCH_FAILED:
+        parts.append("patch failed: " + ", ".join(PATCH_FAILED))
+    STATUS["readcube"] = "; ".join(parts)
+
+
 def setup_readcube(args, uv: str) -> Path | None:
     step("3/7 ReadCube filing (optional, unofficial readcube-mcp)")
     rc = args.root / "readcube-mcp"
@@ -245,10 +286,12 @@ def setup_readcube(args, uv: str) -> Path | None:
         ok(f"Cloned readcube-mcp at {READCUBE_REF[:7]}")
     elif args.update:
         run(["git", "fetch", "origin"], cwd=rc)
+        revert_readcube_patches(rc)
         run(["git", "-c", "advice.detachedHead=false", "checkout", "origin/HEAD"], cwd=rc)
         changed = True
     else:
         skip(f"Found: {rc}")
+    apply_readcube_patches(rc)
     py = venv_bin(rc / ".venv", "python")
     if not py.exists():
         run([uv, "venv", "--python", "3.12", rc / ".venv"])
@@ -455,32 +498,42 @@ def setup_readcube_session(args, rc: Path | None) -> None:
             run([py, "scripts/login_local.py"], cwd=rc, check=False)
     if not quiet_ok([py, "-c", RC_SESSION], cwd=rc):
         warn("No ReadCube session: filing will be skipped.")
-        STATUS["readcube"] = "no session"
+        set_readcube_status("no session")
         return
     ok("ReadCube session works")
 
-    def unverified() -> list[str]:
-        caps = json_tail(run([py, "-c", RC_CAPS, *READCUBE_NEEDED], cwd=rc, capture=True).stdout)
-        return [op for op in READCUBE_NEEDED if caps.get(op) != "VERIFIED"]
+    def unverified(ops=READCUBE_NEEDED) -> list[str]:
+        caps = json_tail(run([py, "-c", RC_CAPS, *ops], cwd=rc, capture=True).stdout)
+        return [op for op in ops if caps.get(op) != "VERIFIED"]
 
+    # set_rating only exists once the patch is applied; without its script there is nothing to run.
+    rating_check = (rc / "scripts" / "verify_rating.py").is_file()
     missing = unverified()
-    if missing and ask(
-            f"Verify writes ({', '.join(missing)}) in a private test collection, then empty it?",
-            args):
+    rating_missing = unverified(READCUBE_OPTIONAL) if rating_check else []
+    if (missing or rating_missing) and ask(
+            f"Verify writes ({', '.join(missing + rating_missing)}) in a private test collection, "
+            "then empty it?", args):
         name = "grounded-lineage verify " + time.strftime("%Y-%m-%d")
-        # verify_api.py can stop on a later, unneeded check; the capabilities decide.
-        run([py, "scripts/verify_api.py", "--config", "readcube.local.toml", "--execute",
-             "--test-collection", name, "--authorized-test-collection", name], cwd=rc, check=False)
+        target = ["--config", "readcube.local.toml", "--execute",
+                  "--test-collection", name, "--authorized-test-collection", name]
+        if missing:
+            # verify_api.py can stop on a later, unneeded check; the capabilities decide.
+            run([py, "scripts/verify_api.py", *target], cwd=rc, check=False)
+        if rating_missing:
+            run([py, "scripts/verify_rating.py", *target], cwd=rc, check=False)
         run([py, "-c", RC_CLEANUP, name], cwd=rc, check=False)
         warn(f"The emptied collection '{name}' cannot be deleted through the API; "
              "delete it in the ReadCube app.")
         missing = unverified()
+        rating_missing = unverified(READCUBE_OPTIONAL) if rating_check else []
     if missing:
         warn(f"Unverified: {', '.join(missing)}; ReadCube filing will be skipped.")
-        STATUS["readcube"] = "unverified"
+        set_readcube_status("unverified")
     else:
         ok("Writes verified (create list, add to list, import DOI)")
-        STATUS["readcube"] = "OK"
+        set_readcube_status("OK")
+    if rating_missing:
+        warn(f"Unverified: {', '.join(rating_missing)}; usage ratings will not be written to ReadCube.")
 
 
 def main() -> None:

@@ -1,0 +1,534 @@
+From d7b489fe962c7ce0a9ab94925e553e3b99a68495 Mon Sep 17 00:00:00 2001
+From: grounded-lineage <noreply@example.invalid>
+Date: Wed, 2 Dec 2026 15:07:34 +0900
+Subject: [PATCH] feat: set_rating (user_data.rating, 1-5) tool, client method
+ and live check
+
+endpoints.json set_rating: PATCH {sync}/collections/{collection_id}/items/{item_id},
+body {item:{user_data:{rating:1..5}}}, SOURCE_CONFIRMED from frontend 5.4.27
+(chunk-HBWHMIBB.js), UNVERIFIED until scripts/verify_rating.py passes.
+client.set_rating accepts only integers 1-5; readcube_set_rating MCP tool.
+scripts/verify_rating.py checks rating write/readback and that notes are
+unchanged in a named test collection (dry-run unless --execute).
+---
+ README.md                      |   1 +
+ docs/api-table.md              |   1 +
+ readcube_client/client.py      |  11 +++
+ readcube_client/endpoints.json |  16 ++++
+ readcube_mcp/server.py         |  17 ++++
+ scripts/verify_rating.py       | 166 +++++++++++++++++++++++++++++++++
+ tests/test_client.py           |  64 +++++++++++++
+ tests/test_mcp.py              |  28 +++++-
+ tests/test_verify_rating.py    | 108 +++++++++++++++++++++
+ 9 files changed, 411 insertions(+), 1 deletion(-)
+ create mode 100644 scripts/verify_rating.py
+ create mode 100644 tests/test_verify_rating.py
+
+diff --git a/README.md b/README.md
+index eb0c8af..83adc13 100644
+--- a/README.md
++++ b/README.md
+@@ -149,6 +149,7 @@ Read [MCP installation and connection instructions](mcp/README.md) for portable
+ | Authors and exports | `readcube_author_statistics`, `readcube_normalize_author_names`, `readcube_export_references` |
+ | Batch metadata | `readcube_batch_update_metadata` |
+ | Notes and tags | `readcube_update_notes`, `readcube_update_tags` |
++| Star rating (1-5) | `readcube_set_rating` |
+ | Lists | `readcube_create_list`, `readcube_rename_list`, `readcube_move_list`, `readcube_manage_list_item`, `readcube_delete_list` |
+ | Smart Lists | `readcube_create_smartlist`, `readcube_update_smartlist`, `readcube_delete_smartlist` |
+ | Annotation writes | `readcube_create_annotation`, `readcube_update_annotation`, `readcube_delete_annotation` |
+diff --git a/docs/api-table.md b/docs/api-table.md
+index 26f1336..4fb4587 100644
+--- a/docs/api-table.md
++++ b/docs/api-table.md
+@@ -9,6 +9,7 @@
+ | `create_item` | POST | `sync` | `/collections/{collection_id}/items` | VERIFIED / SOURCE_CONFIRMED |
+ | `import_identifier` | POST | `sync` | `/collections/{collection_id}/items` | VERIFIED / SOURCE_CONFIRMED |
+ | `update_metadata` | PATCH | `sync` | `/collections/{collection_id}/items/{item_id}` | VERIFIED / SOURCE_CONFIRMED |
++| `set_rating` | PATCH | `sync` | `/collections/{collection_id}/items/{item_id}` | UNVERIFIED / SOURCE_CONFIRMED |
+ | `update_notes` | POST | `sync` | `/collections/{collection_id}/items/{item_id}/set_notes` | VERIFIED / SOURCE_CONFIRMED |
+ | `set_tags` | POST | `sync` | `/collections/{collection_id}/items/{item_id}/set_tags` | VERIFIED / SOURCE_CONFIRMED |
+ | `add_tags` | POST | `sync` | `/collections/{collection_id}/items/{item_id}/add_tags` | VERIFIED / SOURCE_CONFIRMED |
+diff --git a/readcube_client/client.py b/readcube_client/client.py
+index 6a95fa2..a52c167 100644
+--- a/readcube_client/client.py
++++ b/readcube_client/client.py
+@@ -667,6 +667,17 @@ class ReadCubeClient(AbstractContextManager):
+             **kwargs,
+         )
+ 
++    def set_rating(self, collection_id: str, item_id: str, rating: int, **kwargs):
++        """Set the 1-5 star rating (user_data.rating); clearing or lowering is not offered."""
++        if isinstance(rating, bool) or not isinstance(rating, int) or not 1 <= rating <= 5:
++            raise ValueError("Rating must be an integer from 1 to 5")
++        return self._write(
++            "set_rating",
++            {"collection_id": collection_id, "item_id": item_id},
++            {"item": {"user_data": {"rating": rating}}},
++            **kwargs,
++        )
++
+     def update_notes(self, collection_id: str, item_id: str, notes: str, **kwargs):
+         return self._write(
+             "update_notes",
+diff --git a/readcube_client/endpoints.json b/readcube_client/endpoints.json
+index 9fe1206..3190d01 100644
+--- a/readcube_client/endpoints.json
++++ b/readcube_client/endpoints.json
+@@ -143,6 +143,22 @@
+       "needle": "patch(e,r,n){let a=`${w1.baseUrls.sync}/collections/${e}/items/${r}`"
+     }
+   },
++  "set_rating": {
++    "method": "PATCH",
++    "host": "sync",
++    "path": "/collections/{collection_id}/items/{item_id}",
++    "body_contract": "{item:{user_data:{rating:1..5}}}",
++    "response_key": "item",
++    "evidence": "SOURCE_CONFIRMED",
++    "verification": "UNVERIFIED",
++    "discovered": "2026-12-02",
++    "frontend_version": "5.4.27",
++    "source": {
++      "url": "https://app.readcube.com/chunk-HBWHMIBB.js",
++      "character_offset": 2455167,
++      "needle": "patch(e,r,n){let a=`${L1.baseUrls.sync}/collections/${e}/items/${r}`;return Ye(this.http.patch(a,{item:n})"
++    }
++  },
+   "update_notes": {
+     "method": "POST",
+     "host": "sync",
+diff --git a/readcube_mcp/server.py b/readcube_mcp/server.py
+index f1e2ffc..ef43232 100644
+--- a/readcube_mcp/server.py
++++ b/readcube_mcp/server.py
+@@ -739,6 +739,23 @@ def create_server(
+             **permissions(collection_id, authorized, dry_run),
+         )
+ 
++    @server.tool(annotations=write, structured_output=True)
++    def readcube_set_rating(
++        collection_id: str,
++        item_id: str,
++        rating: Annotated[int, Field(ge=1, le=5)],
++        authorized: bool = False,
++        dry_run: bool = False,
++    ) -> dict[str, Any]:
++        """Set the 1-5 star rating of one item; the other user_data fields are not sent."""
++        return call(
++            "set_rating",
++            collection_id,
++            item_id,
++            rating,
++            **permissions(collection_id, authorized, dry_run),
++        )
++
+     @server.tool(annotations=write, structured_output=True)
+     def readcube_update_tags(
+         collection_id: str,
+diff --git a/scripts/verify_rating.py b/scripts/verify_rating.py
+new file mode 100644
+index 0000000..e4b79e8
+--- /dev/null
++++ b/scripts/verify_rating.py
+@@ -0,0 +1,166 @@
++#!/usr/bin/env python3
++"""Opt-in live check of set_rating. Writes are scoped to one explicitly named test collection.
++
++Dry-run (the default) sends no request. With --execute it creates one synthetic item in the
++named test collection, gives it a note, sets a rating, reads the item back independently and
++confirms both the rating and that the note (and every other user_data field) is unchanged.
++Nothing is deleted; empty the test collection with the installer's cleanup.
++"""
++
++import argparse
++import json
++import sys
++import time
++import uuid
++from datetime import UTC, datetime
++from pathlib import Path
++
++sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
++
++from readcube_client import Settings, WriteAuthorization
++from readcube_client.auth import private_json_write
++from readcube_client.errors import ProtocolError, ReadCubeError
++from readcube_client.research import ResearchClient
++
++RATING = 3
++
++
++def verify(args):
++    settings = Settings.from_toml(args.config)
++    evidence = {
++        "at": datetime.now(UTC).isoformat(),
++        "mode": "live" if args.execute else "dry_run",
++        "target_name": args.test_collection,
++        "results": [],
++        "deletions": "not_requested",
++    }
++    output = Path(args.output)
++    output.parent.mkdir(parents=True, exist_ok=True)
++
++    def report(name, result, **detail):
++        evidence["results"].append({"operation": name, "result": result, **detail})
++        private_json_write(output, evidence)
++        print(json.dumps(evidence["results"][-1], ensure_ascii=False), flush=True)
++
++    plan = {
++        "target": args.test_collection,
++        "operations": [
++            "create_synthetic_item",
++            "set_notes",
++            f"set_rating_{RATING}",
++            "independent_readback_rating_and_notes_unchanged",
++        ],
++        "no_deletion": True,
++        "no_external_invites": True,
++    }
++    private_json_write(output.with_suffix(".plan.json"), plan)
++    report("plan", "DRY_RUN_RECORDED", plan=plan)
++    if not args.execute:
++        return
++    if args.authorized_test_collection != args.test_collection:
++        raise ProtocolError("--authorized-test-collection must exactly match --test-collection")
++
++    with ResearchClient(settings, acknowledge_unverified=True) as client:
++
++        def await_readback(predicate, timeout=30):
++            deadline = time.monotonic() + timeout
++            while True:
++                if predicate():
++                    return True
++                if time.monotonic() >= deadline:
++                    return False
++                time.sleep(2)
++
++        matches = [c for c in client.list_collections() if c.get("name") == args.test_collection]
++        if len(matches) > 1:
++            raise ProtocolError(
++                "Multiple test collections with the same name; specify a unique name"
++            )
++        if not matches:
++            body = {
++                "name": args.test_collection,
++                "description": "Disposable API validation records only",
++                "invite_users": {},
++                "add_users": {},
++                "add_groups": {},
++                "discoverable": False,
++                "send_email": False,
++            }
++            collection_id = client._request("create_collection", body=body)["collection"]["id"]
++            report("create_collection", "CREATED", collection_id=collection_id)
++        else:
++            collection_id = matches[0]["id"]
++        settings.write_collections = [collection_id]
++        settings.write_policy = "allowlist"
++        authorization = WriteAuthorization(collection_id=collection_id, authorized=True)
++        writes = {"authorization": authorization, "dry_run": False}
++        private_json_write(
++            Path("research/private/test-target.json"),
++            {"collection_id": collection_id, "name": args.test_collection},
++        )
++
++        title = f"Synthetic rating check {uuid.uuid4()}"
++        item = client.create_item(
++            collection_id, {"item_type": "article", "article": {"title": title}}, **writes
++        )["item"]
++        item_id = item["id"]
++        report("create_item", "CREATED", item_id=item_id)
++        notes = f"Synthetic rating-check note {datetime.now(UTC).isoformat()}"
++        client.update_notes(collection_id, item_id, notes, **writes)
++        if not await_readback(
++            lambda: client.get_item(collection_id, item_id)["user_data"].get("notes") == notes
++        ):
++            raise ProtocolError("set_rating: note was not readable before the rating write")
++        before = dict(client.get_item(collection_id, item_id)["user_data"])
++        before.pop("rating", None)
++
++        client.set_rating(collection_id, item_id, RATING, **writes)
++        after = {}
++
++        def rated():
++            nonlocal after
++            after = dict(client.get_item(collection_id, item_id)["user_data"])
++            return after.get("rating") == RATING
++
++        if not await_readback(rated):
++            raise ProtocolError("set_rating: semantic readback did not match")
++        rest = {key: value for key, value in after.items() if key != "rating"}
++        if after.get("rating") != RATING or type(after.get("rating")) is not int:
++            raise ProtocolError("set_rating: stored rating is not the integer written")
++        if after.get("notes") != notes or rest != before:
++            raise ProtocolError("set_rating: other user_data fields changed (not a merge)")
++        client.record_verified(
++            "set_rating",
++            semantic_check=True,
++            detail=(
++                f"PATCH {{item:{{user_data:{{rating:{RATING}}}}}}} persisted in independent GET; "
++                "notes and other user_data fields unchanged (merge semantics)"
++            ),
++        )
++        report("set_rating", "VERIFIED", check="rating read back, notes unchanged")
++        evidence["audit"] = client.audit
++        evidence["capabilities"] = client.capabilities()
++        private_json_write(output, evidence)
++
++
++def main():
++    parser = argparse.ArgumentParser(description=__doc__)
++    parser.add_argument("--config")
++    parser.add_argument("--test-collection", required=True)
++    parser.add_argument("--authorized-test-collection")
++    parser.add_argument("--execute", action="store_true")
++    parser.add_argument("--output", default="research/private/rating-validation.json")
++    args = parser.parse_args()
++    try:
++        verify(args)
++    except (ReadCubeError, ValueError, KeyError) as error:
++        print(
++            json.dumps({"status": "FAILED", "error": str(error)}, ensure_ascii=False),
++            file=sys.stderr,
++        )
++        return 1
++    return 0
++
++
++if __name__ == "__main__":
++    raise SystemExit(main())
+diff --git a/tests/test_client.py b/tests/test_client.py
+index 387b0d1..7a8e3d9 100644
+--- a/tests/test_client.py
++++ b/tests/test_client.py
+@@ -520,3 +520,67 @@ def test_environment_tilde_paths_expand(monkeypatch):
+         Settings(_env_file=None).session_file
+         == Path.home() / ".config/readcube-client/session.json"
+     )
++
++
++def test_set_rating_plan_body_and_contract(make_client):
++    client = make_client(lambda request: pytest.fail("Dry-run transmitted a request"))
++    plan = client.set_rating("library", "paper", 3, dry_run=True)
++    assert plan.dry_run and not plan.verified
++    assert (plan.method, plan.path) == ("PATCH", "/collections/library/items/paper")
++    assert plan.body == {"item": {"user_data": {"rating": 3}}}
++    entry = client.registry.catalog["set_rating"]
++    assert entry["body_contract"] == "{item:{user_data:{rating:1..5}}}"
++    assert (entry["evidence"], entry["verification"]) == ("SOURCE_CONFIRMED", "UNVERIFIED")
++    assert not client.registry.verified("set_rating")
++
++
++@pytest.mark.parametrize("bad", [0, 6, -1, True, False, None, 3.0, 2.5, "3"])
++def test_set_rating_rejects_everything_but_integers_one_to_five(make_client, bad):
++    client = make_client(lambda request: pytest.fail("Invalid rating transmitted a request"))
++    with pytest.raises(ValueError, match="1 to 5"):
++        client.set_rating("library", "paper", bad, dry_run=True)
++    with pytest.raises(ValueError, match="1 to 5"):
++        client.set_rating(
++            "library",
++            "paper",
++            bad,
++            dry_run=False,
++            authorization=WriteAuthorization(collection_id="library", authorized=True),
++        )
++
++
++@pytest.mark.parametrize("good", [1, 2, 3, 4, 5])
++def test_set_rating_sends_only_the_rating_when_verified(make_client, good):
++    calls = []
++
++    def handler(request):
++        calls.append(request)
++        return httpx.Response(200, json={"item": {"id": "paper", "user_data": {"rating": good}}})
++
++    client = make_client(handler, verified=["set_rating"], write_collections=["library"])
++    result = client.set_rating(
++        "library",
++        "paper",
++        good,
++        dry_run=False,
++        authorization=WriteAuthorization(collection_id="library", authorized=True),
++    )
++    assert len(calls) == 1
++    assert (calls[0].method, calls[0].url.path) == ("PATCH", "/collections/library/items/paper")
++    assert json.loads(calls[0].content) == {"item": {"user_data": {"rating": good}}}
++    assert result["item"]["user_data"]["rating"] == good
++
++
++def test_set_rating_stays_blocked_until_verified(make_client):
++    client = make_client(
++        lambda request: pytest.fail("Unauthorized write transmitted a request"),
++        write_collections=["library"],
++    )
++    with pytest.raises(UnverifiedEndpointError):
++        client.set_rating(
++            "library",
++            "paper",
++            3,
++            dry_run=False,
++            authorization=WriteAuthorization(collection_id="library", authorized=True),
++        )
+diff --git a/tests/test_mcp.py b/tests/test_mcp.py
+index eb1cc0c..5e8101c 100644
+--- a/tests/test_mcp.py
++++ b/tests/test_mcp.py
+@@ -16,7 +16,7 @@ def test_mcp_contract_and_unverified_dryrun(make_client):
+         by_name = {tool.name: tool for tool in tools}
+         assert "readcube_search_papers" in by_name
+         assert "readcube_upload_pdf" in by_name
+-        assert len(tools) == 45
++        assert len(tools) == 46
+         assert by_name["readcube_count_papers"].annotations.read_only_hint is True
+         assert all(tool.output_schema for tool in tools)
+         assert by_name["readcube_delete_paper"].annotations.destructive_hint is True
+@@ -51,6 +51,32 @@ def test_mcp_contract_and_unverified_dryrun(make_client):
+     asyncio.run(check())
+ 
+ 
++def test_set_rating_tool_previews_and_rejects_out_of_range(make_client):
++    client = make_client(lambda request: (_ for _ in ()).throw(AssertionError("No network")))
++    server = create_server(lambda: client)
++
++    async def check():
++        tool = {t.name: t for t in await server.list_tools()}["readcube_set_rating"]
++        assert tool.annotations.read_only_hint is False
++        assert tool.input_schema["properties"]["dry_run"]["default"] is False
++        assert tool.input_schema["properties"]["authorized"]["default"] is False
++        result = await server.call_tool(
++            "readcube_set_rating",
++            {"collection_id": "library", "item_id": "paper", "rating": 4, "dry_run": True},
++        )
++        plan = result.structured_content
++        assert plan["dry_run"] is True and plan["method"] == "PATCH"
++        assert plan["body"] == {"item": {"user_data": {"rating": 4}}}
++        for bad in (0, 6):
++            with pytest.raises(ToolError):
++                await server.call_tool(
++                    "readcube_set_rating",
++                    {"collection_id": "library", "item_id": "paper", "rating": bad, "dry_run": True},
++                )
++
++    asyncio.run(check())
++
++
+ def test_annotation_validation_returns_safe_errors_and_single_write_plan(make_client):
+     client = make_client(lambda request: (_ for _ in ()).throw(AssertionError("No network")))
+     server = create_server(lambda: client)
+diff --git a/tests/test_verify_rating.py b/tests/test_verify_rating.py
+new file mode 100644
+index 0000000..937e6d7
+--- /dev/null
++++ b/tests/test_verify_rating.py
+@@ -0,0 +1,108 @@
++import importlib.util
++import json
++import sys
++from pathlib import Path
++
++import httpx
++import pytest
++
++from readcube_client import ReadCubeClient, Settings
++from readcube_client.research import ResearchClient
++
++SCRIPT = Path(__file__).resolve().parents[1] / "scripts" / "verify_rating.py"
++
++
++def load_script():
++    spec = importlib.util.spec_from_file_location("verify_rating_under_test", SCRIPT)
++    module = importlib.util.module_from_spec(spec)
++    spec.loader.exec_module(module)
++    return module
++
++
++class FakeServer:
++    """In-memory collection; merge=True mimics PATCH merging user_data, False replaces it."""
++
++    def __init__(self, merge=True):
++        self.merge = merge
++        self.items = {}
++        self.requests = []
++
++    def __call__(self, request):
++        self.requests.append((request.method, request.url.path))
++        path = request.url.path
++        body = json.loads(request.content) if request.content else {}
++        if path == "/collections":
++            return httpx.Response(200, json={"collections": [{"id": "lib", "name": "T"}]})
++        if path == "/collections/lib/items" and request.method == "POST":
++            item = {"id": "i1", "collection_id": "lib", **body["item"], "user_data": {}}
++            self.items["i1"] = item
++            return httpx.Response(200, json={"item": item})
++        item = self.items["i1"]
++        if path.endswith("/set_notes"):
++            item["user_data"]["notes"] = body["notes"]
++        elif request.method == "PATCH":
++            patch = body["item"]["user_data"]
++            item["user_data"] = {**item["user_data"], **patch} if self.merge else dict(patch)
++        return httpx.Response(200, json={"item": item})
++
++
++def run(module, tmp_path, monkeypatch, server, *extra):
++    monkeypatch.chdir(tmp_path)
++    settings = Settings(
++        _env_file=None,
++        verification_file=tmp_path / "verified.json",
++        state_dir=tmp_path / "state",
++        min_interval=0,
++        retries=0,
++    )
++    monkeypatch.setattr(module.Settings, "from_toml", classmethod(lambda cls, path: settings))
++    http = httpx.Client(
++        transport=httpx.MockTransport(server), cookies={"fake_test_session": "not-a-real-token"}
++    )
++    monkeypatch.setattr(
++        module,
++        "ResearchClient",
++        lambda s, **kw: ResearchClient(s, http=http, **kw),
++    )
++    monkeypatch.setattr(module.time, "sleep", lambda seconds: None)
++    monkeypatch.setattr(
++        sys, "argv", ["verify_rating.py", "--test-collection", "T", "--output",
++                      str(tmp_path / "out.json"), *extra]
++    )
++    code = module.main()
++    ledger = tmp_path / "verified.json"
++    records = json.loads(ledger.read_text())["operations"] if ledger.exists() else {}
++    return code, records
++
++
++def test_dry_run_sends_nothing_and_stamps_nothing(tmp_path, monkeypatch):
++    server = FakeServer()
++    code, records = run(load_script(), tmp_path, monkeypatch, server)
++    assert code == 0 and server.requests == [] and "set_rating" not in records
++
++
++def test_execute_requires_matching_authorization(tmp_path, monkeypatch):
++    server = FakeServer()
++    code, records = run(load_script(), tmp_path, monkeypatch, server, "--execute")
++    assert code == 1 and server.requests == [] and "set_rating" not in records
++
++
++def test_execute_with_merge_stamps_verified(tmp_path, monkeypatch):
++    server = FakeServer(merge=True)
++    code, records = run(
++        load_script(), tmp_path, monkeypatch, server,
++        "--execute", "--authorized-test-collection", "T",
++    )
++    assert code == 0
++    assert records["set_rating"]["status"] == "VERIFIED" and records["set_rating"]["semantic_check"]
++    assert server.items["i1"]["user_data"]["rating"] == 3
++    assert not any(method == "DELETE" for method, _ in server.requests)
++
++
++def test_execute_without_merge_does_not_stamp(tmp_path, monkeypatch):
++    server = FakeServer(merge=False)
++    code, records = run(
++        load_script(), tmp_path, monkeypatch, server,
++        "--execute", "--authorized-test-collection", "T",
++    )
++    assert code == 1 and "set_rating" not in records
+-- 
+2.55.0.windows.5
+
