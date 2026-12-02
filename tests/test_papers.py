@@ -547,6 +547,27 @@ class PapersRatingTest(unittest.TestCase):
             self.assertEqual(rating, number, stem)
             self.assertIn(word, basis, stem)
 
+    def test_cited_in_any_combined_part_counts(self):
+        self.put("T", "a", record(doi="10.1234/a"))
+        self.put("T", "n", record(doi="10.1234/n", access="excerpts"))
+        self.put("T", "c", record(doi="10.1234/c", access="abstract_only"))
+        self.report("T", "No citations here.\n")
+        (self.root / "T" / "ideas").mkdir()
+        (self.root / "T" / "ideas" / "README.md").write_text("Idea [@a, p.3]\n", encoding="utf-8")
+        (self.root / "T" / "ideas" / "novelty-x.md").write_text("Novel [@n]\n", encoding="utf-8")
+        (self.root / "T" / "ideas" / "calc-y.md").write_text("Plan [@c]\n", encoding="utf-8")
+        for stem, number in (("a", 4), ("n", 3), ("c", 2)):
+            self.assertEqual(self.rate("T", stem)[0], number, stem)
+
+    def test_cited_record_with_lint_errors_says_so(self):
+        data = record(doi="10.1234/a")
+        data.pop("access")  # no readable depth: label 미확인 and lint errors
+        self.put("T", "a", data)
+        self.report("T", "Cited [@a]\n")
+        rating, basis = self.rate("T", "a")
+        self.assertEqual(rating, 1)
+        self.assertRegex(basis, r"cited \[@a\] but record has \d+ lint error")
+
     def test_missing_report_and_lineage_mean_not_cited(self):
         self.put("T", "a", record(doi="10.1234/a"))
         self.assertEqual(self.rate("T", "a")[0], 1)
@@ -673,6 +694,12 @@ class PapersRatingTest(unittest.TestCase):
         for bad in ([{"item_id": "d", "rating": 0}], [{"item_id": "d", "rating": 2.5}], [{"rating": 2}], "x"):
             with self.assertRaises(papers.RatingsError):
                 papers.record_ratings(self.root, bad, "2026-12-02")
+        self.assertEqual(list(papers.load_ledger(self.root)), ["a"])
+
+    def test_null_error_counts_as_success(self):
+        n = papers.record_ratings(self.root, [{"item_id": "a", "rating": 3, "error": None},
+                                              {"item_id": "b", "rating": 3, "error": "boom"}], "2026-12-02")
+        self.assertEqual(n, 1)
         self.assertEqual(list(papers.load_ledger(self.root)), ["a"])
 
     def test_corrupt_ledger_is_refused_not_replaced(self):

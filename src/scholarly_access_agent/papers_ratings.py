@@ -11,7 +11,7 @@ import re
 from pathlib import Path
 from typing import Any
 
-from . import evidence, trace
+from . import combine, evidence, trace
 
 INDEX_DIR = "_papers"
 RATINGS_FILE = "readcube_ratings.json"  # item_id -> {"rating", "date"}; not regenerated, carried across reindex
@@ -26,14 +26,16 @@ def _json(path: Path) -> Any:
 
 
 def _cited_stems(topic: Path) -> set[str]:
-    try:
-        text = (topic / "README.md").read_text(encoding="utf-8")
-    except (OSError, UnicodeDecodeError):
-        return set()
+    """Citation keys in every part of the combined report page (README, ideas/README, novelty, calc plans)."""
     stems: set[str] = set()
-    for _, line, kind in trace._lines(text):
-        if kind == "text":
-            stems |= {item["key"] for _, _, items in trace.citations_in(line) for item in items}
+    for part in combine.default_parts(Path(topic)):
+        try:
+            text = part.read_text(encoding="utf-8")
+        except (OSError, UnicodeDecodeError):
+            continue
+        for _, line, kind in trace._lines(text):
+            if kind == "text":
+                stems |= {item["key"] for _, _, items in trace.citations_in(line) for item in items}
     return stems
 
 
@@ -67,7 +69,7 @@ def _key_evidence(topic: Path) -> dict[str, str]:
 
 
 def usage_rating(record_row: dict, topic: Path) -> tuple[int, str]:
-    """(rating, basis) for one record row, read against its own topic's README.md and lineage.json."""
+    """(rating, basis) for one record row, read against its own topic's report parts and lineage.json."""
     topic = Path(topic)
     stem, label = record_row["stem"], record_row.get("label")
     cited = stem in _cited_stems(topic)
@@ -80,7 +82,12 @@ def usage_rating(record_row: dict, topic: Path) -> tuple[int, str]:
         return 3, f"3: {label}, cited [@{stem}] in report"
     if label in (evidence.LABEL_SECONDARY, evidence.LABEL_ABSTRACT) and cited:
         return 2, f"2: {label}, cited [@{stem}] in report"
-    return 1, "1: filed, not cited as evidence" if not cited else f"1: cited [@{stem}] but read depth {label}"
+    if not cited:
+        return 1, "1: filed, not cited as evidence"
+    errors = record_row.get("lint_errors") or 0
+    if errors:
+        return 1, f"1: cited [@{stem}] but record has {errors} lint error{'s' if errors != 1 else ''}"
+    return 1, f"1: cited [@{stem}] but read depth {label}"
 
 
 def rate_work(work: dict, root: Path) -> None:
@@ -172,7 +179,7 @@ def check_applied(applied: Any) -> list[dict]:
     for entry in applied:
         if not isinstance(entry, dict) or entry.get("item_id") in (None, ""):
             raise RatingsError(f"--applied entry needs an item_id: {entry!r}")
-        if entry.get("ok") is False or "error" in entry:
+        if entry.get("ok") is False or entry.get("error"):
             continue
         rating = entry.get("rating")
         if isinstance(rating, bool) or not isinstance(rating, int) or not 1 <= rating <= 5:
