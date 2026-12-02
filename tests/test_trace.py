@@ -140,6 +140,20 @@ class TraceTests(unittest.TestCase):
         self.assertIn("1.9 not in larkin2014", result["findings"][0]["message"])
         self.assertEqual(result["sentences"][0]["numbers"][0], {"number": "1.4", "found_in": ["larkin2014"]})
 
+    def test_inherited_criterion_gives_only_its_locator_numbers(self):
+        def make(inherited):
+            crit = {"criterion": "c", "judgment": "met, 77 W/mK", "reason": "the other group got 88 W/mK",
+                    "evidence": [{"pdf_page": 9, "read_mode": "pages", "summary": "Table II lists 2.5 W/mK",
+                                  "quote": "kappa = 3.5 W/mK"}]}
+            if inherited:
+                crit["inherited"] = True
+            return {"x2020": rec(results=[], year=2020, criteria=[crit])}
+        for number, expect in (("77", False), ("88", False), ("2.5", True), ("3.5", True)):
+            found, _ = self.rules(f"We saw {number} W/mK [@x2020].\n", make(True))
+            self.assertEqual(found == [], expect, number)
+        found, _ = self.rules("We saw 77 W/mK [@x2020].\n", make(False))
+        self.assertEqual(found, [])
+
     def test_number_cited_to_the_wrong_record(self):
         found, _ = self.rules("Martin found 1.40 W/mK [@kim2025].\n")
         self.assertEqual(found, [("warning", "number_not_in_record")])
