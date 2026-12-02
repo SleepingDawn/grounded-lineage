@@ -126,6 +126,88 @@ class PapersIndexTest(unittest.TestCase):
         self.assertIn("A/A.html", topic)
         self.assertTrue((out / "README.md").is_file())
 
+    def test_malformed_but_valid_json_is_listed(self):
+        self.put("A", "c", record(doi="10.1234/c", criteria=5))
+        self.put("A", "r", record(doi="10.1234/r", results=5))
+        self.put("A", "root", record(doi="10.1234/o"))
+        self.put("B", "t", record(doi="10.1234/o", reused_from={"topic": ["A"], "stem": "root"}))
+        index = papers.build_index(self.root)
+        rows = {r["stem"]: r for w in index["works"] for r in w["records"]}
+        for stem in ("c", "r", "t"):
+            self.assertGreaterEqual(rows[stem]["lint_errors"], 1, stem)
+        self.assertEqual(len(rows), 4)
+
+    def test_vetoed_merge_gives_unique_keys_and_warning(self):
+        self.put("A", "p", record(doi="10.1234/a", paper_id="arXiv:2401.00001"))
+        self.put("A", "m", record(paper_id="arXiv:2401.00001", journal_version="10.1234/b"))
+        self.put("A", "r", record(doi="10.1234/a", openalex="W1"))
+        index = papers.build_index(self.root)
+        keys = [w["key"] for w in index["works"]]
+        self.assertEqual(len(keys), len(set(keys)))
+        self.assertGreaterEqual(len(index["works"]), 2)
+        self.assertTrue(any(w["code"] == "merge_vetoed" for w in index["warnings"]))
+
+    def test_key_prefers_journal_doi_in_any_scan_order(self):
+        for first, second in (("A", "B"), ("B", "A")):
+            with tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                for topic, data in ((first, record(paper_id="arXiv:2401.00001", journal_version="10.1234/j",
+                                                   doi="10.48550/arXiv.2401.00001")),
+                                    (second, record(doi="10.1234/j"))):
+                    (root / topic / "evidence").mkdir(parents=True)
+                    (root / topic / "evidence" / "s.json").write_text(json.dumps(data), encoding="utf-8")
+                work = papers.build_index(root)["works"]
+                self.assertEqual(len(work), 1)
+                self.assertEqual((work[0]["key"], work[0]["slug"]), ("doi:10.1234/j", "10.1234-j"))
+
+    def test_swap_failure_restores_old_and_cleans_tmp(self):
+        self.put("A", "x", record(doi="10.1234/x"))
+        out = papers.write_index(self.root, papers.build_index(self.root))
+        before = (out / "index.json").read_text(encoding="utf-8")
+        orig = Path.rename
+
+        def fail_new(self, target):
+            if self.name.startswith("_papers.tmp"):
+                raise OSError("no")
+            return orig(self, target)
+
+        def fail_aside(self, target):
+            if self.name == "_papers":
+                raise OSError("no")
+            return orig(self, target)
+
+        for fake in (fail_new, fail_aside):
+            with mock.patch.object(Path, "rename", fake), self.assertRaises(OSError):
+                papers.write_index(self.root, papers.build_index(self.root))
+            self.assertEqual((out / "index.json").read_text(encoding="utf-8"), before)
+            self.assertEqual([p.name for p in self.root.iterdir() if p.name.startswith("_papers")], ["_papers"])
+
+    def test_orphaned_old_index_is_restored_not_deleted(self):
+        self.put("A", "x", record(doi="10.1234/x"))
+        orphan = self.root / "_papers.old-1-2"
+        orphan.mkdir()
+        (orphan / "index.json").write_text('{"orphan": true}', encoding="utf-8")
+        orig = Path.rename
+
+        def fail_new(self, target):
+            if self.name.startswith("_papers.tmp"):
+                raise OSError("no")
+            return orig(self, target)
+
+        with mock.patch.object(Path, "rename", fail_new), self.assertRaises(OSError):
+            papers.write_index(self.root, papers.build_index(self.root))
+        self.assertEqual((self.root / "_papers" / "index.json").read_text(encoding="utf-8"), '{"orphan": true}')
+
+    def test_carry_file_survives_from_old_dir(self):
+        orphan = self.root / "_papers.old-1-2"
+        orphan.mkdir()
+        (orphan / "keep.json").write_text("{}", encoding="utf-8")
+        self.put("A", "x", record(doi="10.1234/x"))
+        with mock.patch.object(papers, "CARRY", ("keep.json",)):
+            out = papers.write_index(self.root, papers.build_index(self.root))
+        self.assertTrue((out / "keep.json").is_file())
+        self.assertFalse(orphan.exists())
+
     def test_cli_index_json(self):
         self.put("A", "x", record(doi="10.1234/x"))
         from scholarly_access_agent.cli import main as cli_main

@@ -51,6 +51,19 @@ def _record_row(root: Path, topic: Path, file: Path) -> tuple[dict, Any]:
         row["lint_errors"] = 1
         row["error"] = error or "record is not a JSON object"
         return row, None
+    try:
+        _fill_row(row, data, name, topic)
+    except Exception as exc:  # valid JSON but malformed: list it with an error, never stop the build
+        row = {k: row[k] for k in ("topic", "stem", "path", "read_on", "read_on_source")} | {
+            "label": evidence.LABEL_NONE, "level": "metadata", "version_read": "unknown", "access": None,
+            "criteria": [], "results": [], "locators": 0, "quoted_locators": 0, "locator_list": [],
+            "lint_errors": 1, "reused": [], "adds_reading": False,
+            "error": f"{type(exc).__name__}: {exc}"}
+        return row, None
+    return row, data
+
+
+def _fill_row(row: dict, data: dict, name: str, topic: Path) -> None:
     findings = evidence.lint_record(data, name) + evidence.lint_reuse(data, name, topic)
     row["lint_errors"] = sum(1 for f in findings if f["level"] == "error")
     try:
@@ -74,7 +87,6 @@ def _record_row(root: Path, topic: Path, file: Path) -> tuple[dict, Any]:
     if isinstance(origin, dict):
         row["reused_from"] = origin
         row["adds_reading"] = bool(evidence.fresh_locators(data))
-    return row, data
 
 
 def scan(root: Path) -> list[tuple[dict, Any]]:
@@ -87,7 +99,8 @@ def scan(root: Path) -> list[tuple[dict, Any]]:
 
 # ---------------------------------------------------------------- group
 
-def _group(items: list[tuple[dict, Any]]) -> list[list[tuple[dict, Any]]]:
+def _group(items: list[tuple[dict, Any]], vetoes: list[tuple[str, str, dict, dict]] | None = None
+           ) -> list[list[tuple[dict, Any]]]:
     """Union records sharing an identifier value, unless a shared id kind disagrees (different_work)."""
     owner: dict[tuple[str, str], int] = {}
     parent = list(range(len(items)))
@@ -110,6 +123,8 @@ def _group(items: list[tuple[dict, Any]]) -> list[list[tuple[dict, Any]]]:
                     continue
                 if any(handoff.different_work(items[x][1], items[y][1])
                        for x in members[a] for y in members[b]):
+                    if vetoes is not None:
+                        vetoes.append((kind, value, items[j][0], items[i][0]))
                     continue
                 parent[b] = a
                 members[a] += members.pop(b)
@@ -129,20 +144,27 @@ def _ids(group: list[tuple[dict, Any]]) -> dict[str, list[str]]:
     return {k: sorted(v) for k, v in found.items()}
 
 
-def _slug(ids: dict[str, list[str]], row: dict, taken: set[str]) -> tuple[str, str]:
-    if ids["doi"]:
-        key, base = f"doi:{ids['doi'][0]}", re.sub(r"[^a-z0-9._-]", "-", ids["doi"][0].lower())
-    elif ids["arxiv"]:
-        key, base = f"arxiv:{ids['arxiv'][0]}", "arxiv-" + re.sub(r"[^a-z0-9._-]", "-", ids["arxiv"][0].lower())
-    elif ids["openalex"]:
-        key, base = f"openalex:{ids['openalex'][0]}", "oa-" + ids["openalex"][0].upper()
-    else:
-        key, base = f"record:{row['topic']}/{row['stem']}", re.sub(r"[^a-z0-9._-]", "-", f"{row['topic']}-{row['stem']}".lower())
-    slug, n = base, 2
-    while slug.lower() in taken:
-        slug, n = f"{base}-{n}", n + 1
-    taken.add(slug.lower())
-    return key, slug
+def _preferred_id(ids: dict[str, list[str]], group: list[tuple[dict, Any]], row: dict) -> tuple[str, str]:
+    """(key, slug base): journal DOI, other DOI, arXiv, OpenAlex, else the record; independent of scan order."""
+    journal = sorted({d for _, data in group if isinstance(data, dict)
+                      for d in [evidence._journal_doi(data)] if d and d.lower() in ids["doi"]})
+    dois = journal or [d for d in ids["doi"] if not d.startswith("10.48550/")] or ids["doi"]
+    clean = lambda text: re.sub(r"[^a-z0-9._-]", "-", text.lower())  # noqa: E731
+    if dois:
+        return f"doi:{dois[0]}", clean(dois[0])
+    if ids["arxiv"]:
+        return f"arxiv:{ids['arxiv'][0]}", "arxiv-" + clean(ids["arxiv"][0])
+    if ids["openalex"]:
+        return f"openalex:{ids['openalex'][0]}", "oa-" + ids["openalex"][0].upper()
+    return f"record:{row['topic']}/{row['stem']}", clean(f"{row['topic']}-{row['stem']}")
+
+
+def _unique(base: str, taken: set[str], sep: str) -> str:
+    name, n = base, 2
+    while name.lower() in taken:
+        name, n = f"{base}{sep}{n}", n + 1
+    taken.add(name.lower())
+    return name
 
 
 def build_index(root: Path, today: str | None = None) -> dict:
@@ -154,7 +176,8 @@ def build_index(root: Path, today: str | None = None) -> dict:
     standalone: list[tuple[dict, Any]] = []
     for row, data in items:
         origin = row.get("reused_from")
-        target = by_origin.get((origin.get("topic"), origin.get("stem"))) if origin else None
+        ref = (origin.get("topic"), origin.get("stem")) if origin else None
+        target = by_origin.get(ref) if ref and all(isinstance(v, str) for v in ref) else None
         if target is not None and items[target][0] is not row:
             copies.setdefault(target, []).append(row)
         else:
@@ -165,12 +188,13 @@ def build_index(root: Path, today: str | None = None) -> dict:
             standalone.append((row, data))
     for target, rows in copies.items():  # a copy of a copy is already flattened to the root original
         items[target][0]["reused"] = sorted(rows, key=lambda r: (r["topic"], r["stem"]))
-    works, taken = [], set()
-    for group in _group(standalone):
+    works, slugs, keys, vetoes = [], set(), set(), []
+    for group in _group(standalone, vetoes):
         rows = [row for row, _ in group]
         ids = _ids(group)
-        first = rows[0]
-        key, slug = _slug(ids, first, taken)
+        first = min(rows, key=lambda r: (r["topic"], r["stem"]))
+        key, base = _preferred_id(ids, group, first)
+        key, slug = _unique(key, keys, "#"), _unique(base, slugs, "-")
         datas = [d for _, d in group if isinstance(d, dict)]
         works.append({
             "key": key, "ids": ids,
@@ -178,6 +202,13 @@ def build_index(root: Path, today: str | None = None) -> dict:
             "year": next((d["year"] for d in datas if d.get("year")), None),
             "slug": slug, "records": rows, "usage_rating": None, "usage_basis": [],
         })
+    seen = set()
+    for kind, value, left, right in vetoes:
+        names = sorted({f"{left['topic']}/{left['stem']}", f"{right['topic']}/{right['stem']}"})
+        if (kind, value, *names) not in seen:
+            seen.add((kind, value, *names))
+            warnings.append({"code": "merge_vetoed", "message":
+                             f"{', '.join(names)} share {kind} {value} but other ids differ; kept as separate works"})
     titles: dict[str, list[dict]] = {}
     for work in works:
         titles.setdefault(_norm_title(work["title"]), []).append(work)
@@ -262,33 +293,44 @@ def _write_markdown(out: Path, index: dict) -> None:
     (out / "README.md").write_text(README, encoding="utf-8")
 
 
+def _recover(root: Path) -> list[Path]:
+    """Drop stale temp dirs; restore an orphaned old index when _papers is missing. Returns old dirs left."""
+    for stale in root.glob(f"{INDEX_DIR}.tmp-*"):
+        shutil.rmtree(stale, ignore_errors=True)
+    olds = sorted(root.glob(f"{INDEX_DIR}.old-*"), key=lambda p: p.stat().st_mtime, reverse=True)
+    if olds and not (root / INDEX_DIR).exists():
+        olds.pop(0).rename(root / INDEX_DIR)
+    return olds
+
+
 def write_index(root: Path, index: dict) -> Path:
     """Render into a temp dir, then swap it in. Windows cannot rename over a directory, so move the old aside."""
     root = Path(root)
-    final, tmp, old = root / INDEX_DIR, root / f"{INDEX_DIR}.tmp-{os.getpid()}", root / f"{INDEX_DIR}.old-{os.getpid()}"
-    for stale in (tmp, old):
-        shutil.rmtree(stale, ignore_errors=True)
+    final, tmp = root / INDEX_DIR, root / f"{INDEX_DIR}.tmp-{os.getpid()}"
+    old = root / f"{INDEX_DIR}.old-{os.getpid()}-{time.time_ns()}"
+    leftovers = _recover(root)
     try:
         tmp.mkdir(parents=True)
         (tmp / "index.json").write_text(json.dumps(index, ensure_ascii=False, indent=1), encoding="utf-8")
         _write_markdown(tmp, index)
         for name in CARRY:
-            if (final / name).is_file():
-                shutil.copy2(final / name, tmp / name)
-    except BaseException:
-        shutil.rmtree(tmp, ignore_errors=True)
-        raise
-    moved = final.exists()
-    if moved:
-        final.rename(old)
-    try:
-        tmp.rename(final)
-    except BaseException:
+            source = next((d / name for d in [final, *leftovers] if (d / name).is_file()), None)
+            if source:
+                shutil.copy2(source, tmp / name)
+        moved = final.exists()
         if moved:
-            old.rename(final)
+            final.rename(old)
+        try:
+            tmp.rename(final)
+        except BaseException:
+            if moved:
+                old.rename(final)
+            raise
+    except BaseException:
         shutil.rmtree(tmp, ignore_errors=True)
         raise
-    shutil.rmtree(old, ignore_errors=True)
+    for dead in [old, *leftovers]:
+        shutil.rmtree(dead, ignore_errors=True)
     return final
 
 
