@@ -1,6 +1,7 @@
 import json
 import os
 import tempfile
+import time
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -26,6 +27,10 @@ class PapersIndexTest(unittest.TestCase):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
         self.root = Path(tmp.name)
+
+    def age(self, path, hours=2):
+        old = time.time() - hours * 3600
+        os.utime(path, (old, old))
 
     def put(self, topic, stem, data):
         folder = self.root / topic / "evidence"
@@ -187,6 +192,7 @@ class PapersIndexTest(unittest.TestCase):
         orphan = self.root / "_papers.old-1-2"
         orphan.mkdir()
         (orphan / "index.json").write_text('{"orphan": true}', encoding="utf-8")
+        self.age(orphan)
         orig = Path.rename
 
         def fail_new(self, target):
@@ -202,11 +208,44 @@ class PapersIndexTest(unittest.TestCase):
         orphan = self.root / "_papers.old-1-2"
         orphan.mkdir()
         (orphan / "keep.json").write_text("{}", encoding="utf-8")
+        self.age(orphan)
         self.put("A", "x", record(doi="10.1234/x"))
         with mock.patch.object(papers, "CARRY", ("keep.json",)):
             out = papers.write_index(self.root, papers.build_index(self.root))
         self.assertTrue((out / "keep.json").is_file())
         self.assertFalse(orphan.exists())
+
+    def test_only_stale_temp_dirs_are_removed(self):
+        self.put("A", "x", record(doi="10.1234/x"))
+        fresh, old = self.root / "_papers.tmp-111", self.root / "_papers.tmp-222"
+        fresh.mkdir()
+        old.mkdir()
+        self.age(old)
+        papers.write_index(self.root, papers.build_index(self.root))
+        self.assertTrue(fresh.exists())
+        self.assertFalse(old.exists())
+
+    def test_fresh_old_dir_is_not_restored_or_deleted(self):
+        self.put("A", "x", record(doi="10.1234/x"))
+        fresh = self.root / "_papers.old-1-2"
+        fresh.mkdir()
+        (fresh / "index.json").write_text('{"fresh": true}', encoding="utf-8")
+        out = papers.write_index(self.root, papers.build_index(self.root))
+        self.assertTrue(fresh.exists())
+        self.assertIn("works", json.loads((out / "index.json").read_text(encoding="utf-8")))
+
+    def test_dir_vanishing_during_scan_does_not_raise(self):
+        ghost = self.root / "_papers.old-9-9"
+        ghost.mkdir()
+        real_stat = Path.stat
+
+        def vanish(self, *a, **k):
+            if self.name == ghost.name:
+                raise FileNotFoundError(self.name)
+            return real_stat(self, *a, **k)
+
+        with mock.patch.object(Path, "stat", vanish):
+            self.assertEqual(papers._recover(self.root), [])
 
     def test_cli_index_json(self):
         self.put("A", "x", record(doi="10.1234/x"))

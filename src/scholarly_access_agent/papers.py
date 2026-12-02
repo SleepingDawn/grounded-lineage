@@ -21,6 +21,7 @@ INDEX_DIR = "_papers"
 CARRY: tuple[str, ...] = ()  # files in the old _papers/ copied into the new one (Task 7: readcube_ratings.json)
 KINDS = ("doi", "arxiv", "openalex")
 CLIP = 300
+STALE_SECONDS = 3600  # temp/old dirs younger than this may belong to a concurrent run
 
 
 # ---------------------------------------------------------------- scan
@@ -293,13 +294,35 @@ def _write_markdown(out: Path, index: dict) -> None:
     (out / "README.md").write_text(README, encoding="utf-8")
 
 
+def _stale(root: Path, pattern: str) -> list[tuple[float, Path]]:
+    """Dirs matching pattern whose mtime is older than STALE_SECONDS, newest first; vanished dirs are skipped.
+    Younger ones may belong to a concurrent run and are left alone."""
+    out = []
+    try:
+        found = list(root.glob(pattern))
+    except OSError:
+        return out
+    for path in found:
+        try:
+            mtime = path.stat().st_mtime
+        except OSError:
+            continue
+        if time.time() - mtime > STALE_SECONDS:
+            out.append((mtime, path))
+    return sorted(out, reverse=True)
+
+
 def _recover(root: Path) -> list[Path]:
     """Drop stale temp dirs; restore an orphaned old index when _papers is missing. Returns old dirs left."""
-    for stale in root.glob(f"{INDEX_DIR}.tmp-*"):
+    for _, stale in _stale(root, f"{INDEX_DIR}.tmp-*"):
         shutil.rmtree(stale, ignore_errors=True)
-    olds = sorted(root.glob(f"{INDEX_DIR}.old-*"), key=lambda p: p.stat().st_mtime, reverse=True)
+    olds = [p for _, p in _stale(root, f"{INDEX_DIR}.old-*")]
     if olds and not (root / INDEX_DIR).exists():
-        olds.pop(0).rename(root / INDEX_DIR)
+        try:
+            olds[0].rename(root / INDEX_DIR)
+            olds.pop(0)
+        except OSError:
+            pass  # vanished or taken by a concurrent run; carry from it only if it still exists
     return olds
 
 
