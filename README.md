@@ -144,6 +144,8 @@ A spent OpenAlex daily quota stops a lineage command with exit code 3; caches ar
 
 Run `scholarly-access-agent lineage openalex-check` to check the same API route used by collection. The command reports an HTTP status or the type of connection failure. Set `GROUNDED_LINEAGE_OPENALEX_PUBLIC=1` for a connection check or a bounded collection that sends no stored API key. In PowerShell, set it for the current process with `$env:GROUNDED_LINEAGE_OPENALEX_PUBLIC = '1'`. A pre-HTTP network denial calls for an execution environment with authorized outbound access. The public option controls credentials and uses OpenAlex's public quota.
 
+**Paper index (`_papers/`).** `scholarly-access-agent papers index` rebuilds `<root>/_papers/` (`index.json`, one note per paper, one per topic, `README.md`) from every topic's evidence records; it never writes inside topic folders. `papers lookup <id>...` (DOI, arXiv, OpenAlex; or `--file`) finds papers already read under any topic, best reading level first. `papers reuse <Topic>/<stem> --into <topic folder>` copies such a record with its provenance (`reused_from`); reused facts are kept, earlier judgments stay marked `inherited`, and reports and the page show "재사용" so nothing is mistaken for a fresh reading.
+
 ## Evidence honesty rules
 
 - **Journal first.** Read the version of record before the arXiv/preprint; label every record with the version actually read and why a preprint was used.

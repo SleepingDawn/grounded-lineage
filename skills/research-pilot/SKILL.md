@@ -69,7 +69,7 @@ In Claude Code use AskUserQuestion with the recommendation first; elsewhere a nu
 
 ## Run log
 
-`<Topic>/run.jsonl`, one JSON object per line: `{"ts", "run", "playbook", "step", "event": "start|checkpoint|stage|degrade|stop|done", ...}`. Checkpoints record the options and the choice (`user` or `auto`); stages record the cost-ledger entry. A resumed run reads it to find its place. Run id: `<Topic>-YYYYMMDD-HHMM`.
+`<Topic>/run.jsonl`, one JSON object per line: `{"ts", "run", "playbook", "step", "event": "start|checkpoint|stage|degrade|stop|reuse|done", ...}`. Checkpoints record the options and the choice (`user` or `auto`); stages record the cost-ledger entry. A resumed run reads it to find its place. Run id: `<Topic>-YYYYMMDD-HHMM`. After each paper-index lookup, log `{"event": "reuse", "count": n}` (records reused from earlier topics); the final report's method note states the total as "재사용으로 읽지 않은 편수". It is measured, so `cost estimate` and the dry run do not include it (a dry run does not search or look up).
 
 ## Sub-agents
 
