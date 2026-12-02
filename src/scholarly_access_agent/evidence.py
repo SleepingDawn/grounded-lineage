@@ -16,6 +16,7 @@ Format: skills/snu-library-scholarly-access/references/evidence-format.md.
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import re
 import sys
@@ -42,6 +43,10 @@ LABEL_SECONDARY = "인용 맥락만"
 LABEL_ABSTRACT = "초록만 확인"
 LABEL_NONE = "미확인"
 
+# Read-depth order, lowest first: a reused record may not claim more than its source did.
+LABEL_RANK = {LABEL_NONE: 0, LABEL_ABSTRACT: 1, LABEL_SECONDARY: 2, LABEL_EXCERPTS: 3, LABEL_BODY: 4}
+QUOTE_MAX = 200
+
 GRADES = {"exact": 5, "high": 4, "medium": 3, "low": 2, "none": 1}
 VERDICTS = ("not-novel", "reframe", "provisional", "novel")
 
@@ -59,6 +64,16 @@ def locators(record: dict) -> list[dict]:
         if isinstance(criterion, dict):
             out.extend(e for e in (criterion.get("evidence") or []) if isinstance(e, dict))
     return out
+
+
+def copied_locators(record: dict) -> list[dict]:
+    """Locators copied from another topic's record (`copied: true`)."""
+    return [l for l in locators(record) if l.get("copied")]
+
+
+def fresh_locators(record: dict) -> list[dict]:
+    """Locators added in this topic (not `copied`)."""
+    return [l for l in locators(record) if not l.get("copied")]
 
 
 def _has_page(loc: dict) -> bool:
@@ -254,10 +269,59 @@ def lint_record(record: Any, file: str) -> list[dict[str, str]]:
 
     out.extend(lint_results(record, file))
 
+    long_quotes = [x for x in locs + [r for r in record.get("results") or [] if isinstance(r, dict)]
+                   if len(str(x.get("quote") or "")) > QUOTE_MAX]
+    if long_quotes:
+        warn("quote_too_long", f"{len(long_quotes)} quote(s) longer than {QUOTE_MAX} characters: "
+             "quote the shortest span that carries the point")
+
     venue = record.get("venue_type")
     if venue in PRELIMINARY_VENUES or access in PRELIMINARY_ACCESS:
         why = f"venue_type {venue}" if venue in PRELIMINARY_VENUES else f"access {access}"
         out.append(_finding("info", file, "preliminary_evidence", f"예비 근거 only ({why})"))
+    return out
+
+
+def lint_reuse(record: Any, file: str, topic: Path) -> list[dict[str, str]]:
+    """Rules for records that copy another topic's evidence (`reused_from`, `inherited`/`reused`, `copied`)."""
+    out: list[dict[str, str]] = []
+    if not isinstance(record, dict):
+        return out
+    err = lambda rule, msg: out.append(_finding("error", file, rule, msg))  # noqa: E731
+    warn = lambda rule, msg: out.append(_finding("warning", file, rule, msg))  # noqa: E731
+    origin = record.get("reused_from")
+    origin = origin if isinstance(origin, dict) else None
+    for criterion in record.get("criteria") or []:
+        if not isinstance(criterion, dict) or not (criterion.get("inherited") or criterion.get("reused")):
+            continue
+        name = str(criterion.get("criterion") or "?")
+        if origin is None:
+            err("reuse_mark_without_source", f"criterion {name!r} is marked inherited/reused but the record "
+                "has no reused_from")
+        elif any(isinstance(e, dict) and not e.get("copied") for e in criterion.get("evidence") or []):
+            err("reuse_locator_not_copied", f"criterion {name!r} is marked inherited/reused but a locator "
+                "lacks copied: true")
+    if origin is None:
+        return out
+
+    ceiling = LABEL_RANK.get(str(origin.get("label") or ""))
+    if ceiling is not None:
+        label = derive_label(record)["label"]
+        if LABEL_RANK[label] > ceiling:
+            fresh = derive_label({**record, "criteria": [{"evidence": fresh_locators(record)}]})["label"]
+            if LABEL_RANK[fresh] < LABEL_RANK[label]:
+                err("reuse_label_above_source", f"label {label} but the source was read as "
+                    f"{origin['label']} and no fresh locator supports more")
+
+    stem, source_topic = origin.get("stem"), origin.get("topic")
+    if not stem or not source_topic:
+        return out
+    source = topic.parent / str(source_topic) / "evidence" / f"{stem}.json"
+    if not source.is_file():
+        warn("reuse_source_missing", f"source record {source_topic}/evidence/{stem}.json not found")
+    elif hashlib.sha256(source.read_bytes()).hexdigest() != origin.get("source_sha256"):
+        warn("reuse_source_changed", f"source record {source_topic}/evidence/{stem}.json changed since it "
+             "was copied (source_sha256 differs)")
     return out
 
 
@@ -416,6 +480,7 @@ def lint_folder(path: str | Path) -> dict[str, Any]:
             if kind == "evidence":
                 records += 1
                 findings.extend(lint_record(data, name))
+                findings.extend(lint_reuse(data, name, topic))
                 source = data.get("source_file") if isinstance(data, dict) else None
                 if source and not (topic / str(source)).is_file():
                     findings.append(_finding("warning", name, "source_file_missing",

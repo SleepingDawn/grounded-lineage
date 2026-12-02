@@ -245,5 +245,78 @@ class RenderHookTests(unittest.TestCase):
             self.assertEqual(result["warnings"][-1], "evidence_lint_failed: RuntimeError")
 
 
+class ReuseLintTests(unittest.TestCase):
+    def reused(self, source_label="초록만 확인", sha="0" * 64, **fields):
+        base = rec(reused_from={"topic": "Src", "stem": "p1", "read_on": "2026-01-01", "copied_on": "2026-02-01",
+                                "source_sha256": sha, "label": source_label, "via": "papers reuse"})
+        base.update(fields)
+        return base
+
+    def lint(self, record, topic=Path("nowhere") / "Topic"):
+        return evidence.lint_reuse(record, "x.json", topic)
+
+    def test_quote_too_long_warns(self):
+        long = rec(criteria=locs({"pdf_page": 5, "quote": "a" * 201}))
+        self.assertIn("quote_too_long", rules(lint_record(long, "x.json"), "warning"))
+        ok = rec(criteria=locs({"pdf_page": 5, "quote": "a" * evidence.QUOTE_MAX}))
+        self.assertNotIn("quote_too_long", rules(lint_record(ok, "x.json")))
+
+    def test_quote_too_long_in_results_warns(self):
+        record = rec(results=[{"quantity": "q", "value": 1, "unit": "", "pdf_page": 5, "quote": "a" * 201}])
+        self.assertIn("quote_too_long", rules(lint_record(record, "x.json"), "warning"))
+
+    def test_inherited_without_reused_from_is_error(self):
+        record = rec(criteria=[{"criterion": "c", "inherited": True, "evidence": [{"pdf_page": 5, "copied": True}]}])
+        self.assertIn("reuse_mark_without_source", rules(self.lint(record), "error"))
+
+    def test_inherited_locator_must_be_copied(self):
+        record = self.reused(source_label="본문 확인",
+                             criteria=[{"criterion": "c", "inherited": True, "evidence": [{"pdf_page": 5}]}])
+        self.assertIn("reuse_locator_not_copied", rules(self.lint(record), "error"))
+
+    def test_label_ceiling_from_snapshot(self):
+        record = self.reused(criteria=locs({"pdf_page": 5, "read_mode": "pages", "copied": True}))
+        self.assertIn("reuse_label_above_source", rules(self.lint(record), "error"))
+
+    def test_label_rises_with_fresh_locator(self):
+        record = self.reused(criteria=locs({"pdf_page": 5, "read_mode": "pages", "copied": True},
+                                           {"pdf_page": 3, "read_mode": "pages"}))
+        self.assertNotIn("reuse_label_above_source", rules(self.lint(record)))
+        self.assertEqual([l["pdf_page"] for l in evidence.fresh_locators(record)], [3])
+        self.assertEqual([l["pdf_page"] for l in evidence.copied_locators(record)], [5])
+
+    def test_reuse_source_missing_warns(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            findings = self.lint(self.reused(source_label="본문 확인"), Path(tmp) / "Topic")
+        self.assertIn("reuse_source_missing", rules(findings, "warning"))
+        self.assertEqual(rules(findings, "error"), set())
+
+    def test_reuse_source_changed_warns(self):
+        import hashlib
+        with tempfile.TemporaryDirectory() as tmp:
+            src = Path(tmp) / "Src" / "evidence"
+            src.mkdir(parents=True)
+            data = b'{"paper_id": "x"}'
+            (src / "p1.json").write_bytes(data)
+            topic = Path(tmp) / "Topic"
+            same = self.lint(self.reused(source_label="본문 확인", sha=hashlib.sha256(data).hexdigest()), topic)
+            diff = self.lint(self.reused(source_label="본문 확인"), topic)
+        self.assertNotIn("reuse_source_changed", rules(same))
+        self.assertIn("reuse_source_changed", rules(diff, "warning"))
+
+    def test_existing_records_unchanged(self):
+        self.assertEqual(lint_record(rec(), "x.json"), [])
+        self.assertEqual(self.lint(rec()), [])
+
+    def test_lint_folder_runs_reuse_rules(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            topic = Path(tmp) / "Topic"
+            (topic / "evidence").mkdir(parents=True)
+            record = self.reused(criteria=locs({"pdf_page": 5, "read_mode": "pages", "copied": True}))
+            (topic / "evidence" / "a.json").write_text(json.dumps(record), encoding="utf-8")
+            found = rules(lint_folder(topic)["findings"])
+        self.assertTrue({"reuse_label_above_source", "reuse_source_missing"} <= found)
+
+
 if __name__ == "__main__":
     unittest.main()
