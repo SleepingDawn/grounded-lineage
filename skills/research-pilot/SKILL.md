@@ -7,9 +7,17 @@ description: Use when the user wants a literature review or research-topic recom
 
 ## Overview
 
-One entry point that picks a playbook, runs the research skills in a fixed order, stops at most twice for the user (each stop with a recommended option first), and keeps every run inside a token budget it estimates, measures and learns from. The skills do the work; the pilot only routes, gates, budgets and logs.
+One entry point that picks a playbook, runs the research skills in order, and stops at most twice for the user with a recommended option first. The pilot estimates the budget, applies the run's cap when planning each stage, and records measurable usage. The research skills do the work.
 
 **REQUIRED SUB-SKILLS:** snu-library-scholarly-access (all reading, access rules, reports) and, for topics, research-topic-scout. Models and efforts: snu-library `references/research-models.md`; the `<research root>/research-pilot.md` settings file overrides them.
+
+## Dry run
+
+Handle a dry run (예행, "비용만", `--dry-run`) before entering any execution playbook or resuming a run. Select the playbook for the estimate from the request. Use the request, local settings and prior run metadata already on disk.
+
+Use the read-only `scholarly-access-agent cost estimate` command for status and topics. For lineage and novelty, use the estimator counts in the corresponding playbook's Estimate step without running its other steps. For a new lineage with no local seed, leave seed selection pending and estimate from the planned reading allowance. For a calculation dry run, estimate compute from the supplied or already-local inputs and mark missing parameters as assumptions or unknowns.
+
+Keep the project and ledger read-only. Skip searches, seed lookup, external access probes, paper retrieval, folder setup, archiving, run logs, settings updates and rendering. Report the plan, estimated budget, applicable cap and unresolved inputs, then end the turn. Auto-recommend applies only to execution.
 
 ## Route
 
@@ -22,7 +30,7 @@ One entry point that picks a playbook, runs the research skills in a fixed order
 | is this one idea new, has someone done X | [playbooks/novelty.md](playbooks/novelty.md) |
 | turn a recommended topic or a paper's method into calculations | [playbooks/calculation.md](playbooks/calculation.md) |
 
-Two readings both plausible and the choice is reversible: pick one, say which in one line, continue. Dry run (예행, "비용만", `--dry-run`): run the playbook to checkpoint ① and stop there; spend nothing on search or reading.
+For execution, follow the selected playbook. When two readings are plausible and the choice is reversible, pick one and state it briefly before continuing.
 
 ## Settings
 
