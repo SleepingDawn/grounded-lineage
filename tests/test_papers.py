@@ -374,6 +374,53 @@ class PapersLookupReuseTest(unittest.TestCase):
         with self.assertRaisesRegex(papers.ReuseError, "<Topic>/<stem>"):
             papers.reuse(self.root, "nostem", self.root / "B")
 
+    def test_reuse_refuses_into_outside_root(self):
+        self.reuse_source()
+        other = self.root / "B" / "nested"
+        other.mkdir()
+        with self.assertRaisesRegex(papers.ReuseError, "directly under"):
+            papers.reuse(self.root, "A/a", other)
+        with tempfile.TemporaryDirectory() as tmp, self.assertRaisesRegex(papers.ReuseError, "directly under"):
+            papers.reuse(self.root, "A/a", Path(tmp))
+
+    def test_reuse_via_is_root_outward_over_two_hops(self):
+        into_b = self.reuse_source()
+        data = json.loads((self.root / "A" / "evidence" / "a.json").read_text(encoding="utf-8"))
+        # legacy chain A <- X <- B: B's reused_from names the root and lists X as a hop
+        papers.reuse(self.root, "A/a", into_b, today="2026-12-01")
+        path = into_b / "evidence" / "a.json"
+        rec = json.loads(path.read_text(encoding="utf-8"))
+        rec["reused_from"]["via"] = ["X/a"]
+        path.write_text(json.dumps(rec), encoding="utf-8")
+        (self.root / "C").mkdir()
+        out = json.loads(papers.reuse(self.root, "B/a", self.root / "C").read_text(encoding="utf-8"))
+        self.assertEqual(out["reused_from"]["via"], ["X/a", "B/a"])
+        self.assertEqual(out["reused_from"]["topic"], "A")
+
+    def test_lookup_reports_every_matching_work(self):
+        self.put("D", "d", record(doi="10.1234/x", paper_id="arXiv:2401.00001"))
+        self.put("F", "f", record(doi="10.1234/x", openalex="W77"))
+        self.put("E", "e", record(paper_id="arXiv:2401.00002", openalex="W77"))
+        self.built()
+        row = papers.lookup(self.root, ["W77", "10.1234/x"])["results"][0]
+        self.assertTrue(row["found"])
+        self.assertTrue(row["ambiguous"])
+        stems = sorted(r["stem"] for w in [row["work"], *row["also"]] for r in w["records"])
+        self.assertEqual(stems, ["d", "e", "f"])
+        single = papers.lookup(self.root, ["10.1234/x"])["results"][0]
+        self.assertEqual(single["also"], [])
+        self.assertNotIn("ambiguous", single)
+
+    def test_cli_lookup_missing_file_exits_2(self):
+        from scholarly_access_agent.cli import main as cli_main
+        import io
+        from contextlib import redirect_stderr
+        err = io.StringIO()
+        with redirect_stderr(err):
+            code = cli_main(["papers", "lookup", "--file", str(self.root / "nope.txt"), "--root", str(self.root)])
+        self.assertEqual(code, 2)
+        self.assertIn("cannot read --file", err.getvalue())
+
     def test_cli_lookup_and_reuse(self):
         into = self.reuse_source()
         from scholarly_access_agent.cli import main as cli_main

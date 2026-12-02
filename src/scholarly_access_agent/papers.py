@@ -392,10 +392,13 @@ def lookup(root: Path, ids: list[str], rebuild: bool = False) -> dict:
     for query in ids:
         text = str(query).strip()
         found = handoff.identifiers({"paper_id": text, "doi": text, "url": text, "openalex": text})
-        work = next((w for w in index["works"]
-                     if any(v in w["ids"].get(k, []) for k, vs in found.items() for v in vs)), None)
-        results.append({"query": query, "found": work is not None,
-                        "work": _sort_records(work) if work else None})
+        hits = [w for w in index["works"]
+                if any(v in w["ids"].get(k, []) for k, vs in found.items() for v in vs)]
+        row = {"query": query, "found": bool(hits), "work": _sort_records(hits[0]) if hits else None,
+               "also": [_sort_records(w) for w in hits[1:]]}
+        if hits[1:]:
+            row["ambiguous"] = True  # merge was vetoed: the id belongs to more than one work
+        results.append(row)
     return {"stale": stale, "results": results}
 
 
@@ -435,7 +438,7 @@ def reuse(root: Path, source: str, into: Path, stem: str | None = None, today: s
             break
         if not all(isinstance(origin.get(k), str) and origin[k] for k in ("topic", "stem")):
             raise ReuseError(f"{topic}/{name} has a reused_from without topic/stem, cannot find the original")
-        via += [v for v in origin.get("via") or [] if isinstance(v, str)] + [f"{topic}/{name}"]
+        via = [*(v for v in origin.get("via") or [] if isinstance(v, str)), f"{topic}/{name}", *via]  # root-outward
         topic, name = origin["topic"], origin["stem"]
         file, data = _source_record(root, topic, name)
     else:
@@ -445,6 +448,9 @@ def reuse(root: Path, source: str, into: Path, stem: str | None = None, today: s
         raise ReuseError(f"invalid stem {new_stem!r}")
     if not into.is_dir():
         raise ReuseError(f"target topic folder not found: {into}")
+    if into.resolve().parent != root.resolve():
+        raise ReuseError(f"{into} is not a topic folder directly under the research root {root}; "
+                         "the copy's reused_from could not be verified")
     target = into / "evidence" / f"{new_stem}.json"
     if target.exists():
         raise ReuseError(f"{target} already exists; refusing to overwrite (pick another --stem)")
@@ -506,7 +512,11 @@ def main(argv=None) -> int:
     if args.command == "lookup":
         ids = list(args.ids)
         if args.file:
-            ids += [ln.strip() for ln in Path(args.file).read_text(encoding="utf-8").splitlines() if ln.strip()]
+            try:
+                ids += [ln.strip() for ln in Path(args.file).read_text(encoding="utf-8").splitlines() if ln.strip()]
+            except (OSError, UnicodeDecodeError) as exc:
+                print(f"cannot read --file {args.file}: {exc}", file=sys.stderr)
+                return 2
         if not ids:
             print("give at least one id or --file", file=sys.stderr)
             return 2
