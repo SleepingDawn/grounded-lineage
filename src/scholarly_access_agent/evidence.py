@@ -313,7 +313,8 @@ def lint_reuse(record: Any, file: str, topic: Path) -> list[dict[str, str]]:
         if LABEL_RANK[label] > ceiling:
             fresh = fresh_locators(record)
             # access alone gives fulltext a floor, so a rise needs a locator added in this topic
-            if not fresh or LABEL_RANK[derive_label({**record, "criteria": [{"evidence": fresh}]})["label"]]                     < LABEL_RANK[label]:
+            fresh_label = derive_label({**record, "criteria": [{"evidence": fresh}]})["label"] if fresh else None
+            if fresh_label is None or LABEL_RANK[fresh_label] < LABEL_RANK[label]:
                 err("reuse_label_above_source", f"label {label} but the source was read as "
                     f"{origin['label']} and no fresh locator supports more")
 
