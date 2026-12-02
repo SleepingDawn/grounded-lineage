@@ -34,7 +34,7 @@ grounded-lineage는 조사마다 연구 루트(`SNU_RESEARCH_ROOT`) 아래에 �
 
 ## 3. 제약
 
-- 연구 루트는 Dropbox 안에 있다. 여러 세션이 동시에 돌 수 있다. 색인 파일은 임시 파일에 쓴 뒤 rename으로 원자적으로 교체한다. 주제 폴더의 원본 기록은 색인 명령이 절대 수정하지 않는다.
+- 연구 루트는 Dropbox 안에 있다. 여러 세션이 동시에 돌 수 있다. 색인 파일은 `_papers/` 안에서 한 파일씩, 같은 폴더의 임시 파일에 쓴 뒤 `os.replace`로 원자적으로 교체하고 `index.json`을 마지막에 쓴다(2026-12-02 변경: Dropbox rename 잠금 이후. 이전에는 임시 폴더 + 폴더 rename). 주제 폴더의 원본 기록은 색인 명령이 절대 수정하지 않는다.
 - 데스크톱에서는 몇 초짜리 테스트만 돌린다. 전체 테스트는 DGX/Odin에서 돌린다(사용자 규칙).
 - 저작권과 TDM 때문에 앵커는 짧게 둔다. 원문 그대로 한두 문장, 200자 이하로 하고, 길면 lint가 경고한다. 전문이나 긴 인용은 저장하지 않는다.
 - 읽기 깊이 라벨은 `access`와 `read_mode`에서 계산한다(`evidence.derive_label`). 사람이 라벨을 직접 쓰지 않는다는 원칙을 유지한다.
@@ -60,7 +60,13 @@ grounded-lineage는 조사마다 연구 루트(`SNU_RESEARCH_ROOT`) 아래에 �
 
 ### 5.2 통합 색인 생성: `scholarly-access-agent papers index`
 - 입력은 연구 루트다(`--root`로 바꿀 수 있음). 루트의 하위 폴더 중 `evidence/`가 있는 폴더만 주제로 본다. `_papers/`와 숨김 폴더는 건너뛴다.
-- 출력 위치는 `<root>/_papers/`이고, 매번 전체를 새로 쓴다.
+- 출력 위치는 `<root>/_papers/`다. 매번 모든 출력을 메모리에서 만든 뒤 파일마다 제자리에서 쓴다.
+  (2026-12-02 변경: Dropbox rename 잠금 이후. 이전에는 `_papers.tmp-<pid>`에 전체를 쓰고 폴더째 rename으로 바꿨다. 실제 Dropbox 루트에서 새 폴더의 rename이 29초 넘게 WinError 5로 거부되는 일이 있었고, 짧은 rename 시험은 0–4초에 성공했으므로 더 오래 기다리는 것은 해법이 아니었다. 폴더 교체는 매번 약 718개 파일을 다시 써서 Dropbox 동기화를 일으켰고, 별점 기록을 옮겨 담아야 해서 기록을 잃을 뻔했다.)
+  - 기존 파일과 바이트가 같으면 쓰지 않는다(수정 시각 유지). 다르면 같은 폴더의 `<파일>.tmp-<pid>-<n>`에 쓰고 `os.replace`로 교체한다. 잠금 오류만 파일당 약 29초 재시도하고, 끝내 실패하면 임시 파일을 지우고 어느 파일인지 밝혀 실패한다(CLI는 한 줄 메시지, 종료 코드 1).
+  - `index.json`은 모든 Markdown 뒤에 마지막으로 쓴다. lookup과 stale 판정은 `index.json`만 읽으므로 이것이 커밋 지점이다. 내용이 `built_on`/`built_epoch` 말고 같고 그 `built_epoch` 뒤에 수정된 기록이 없으면 `index.json`도 다시 쓰지 않는다.
+  - 이번 빌드가 만들지 않은 `works/*.md`, `topics/*.md`는 지운다(잠겨 있으면 경고만). `_papers/` 최상위의 다른 파일, 특히 `readcube_ratings.json`은 색인 명령이 읽지도 쓰지도 않는다.
+  - 두 실행이 겹치면 Markdown 쓰기가 섞일 수 있다. 파일 하나의 교체는 원자적이고 `index.json`은 마지막에 쓴 실행 것이 남는다. 이것은 받아들인다.
+  - 예전 방식의 잔여물 정리(한 번만 의미 있음, 실패해도 계속): `_papers/`가 없고 1시간 넘은 `_papers.old-*`가 있으면 가장 새것을 `_papers`로 되돌린다. `_papers/`에 별점 기록이 없으면 `_papers.old-*`/`_papers.tmp-*` 중 가장 새 기록을 복사해 넣는다(이미 있는 기록은 덮지 않는다). 그 뒤 1시간 넘은 그런 폴더를 지운다(아직 복사하지 못한 유일한 별점 기록을 가진 폴더는 남긴다). `_papers/`, `works/`, `topics/` 안의 1시간 넘은 `*.tmp-*` 파일도 지운다. 1시간 규칙은 예전 버전의 동시 실행을 건드리지 않기 위한 것이다.
   - `index.json`: 기계용 색인. work마다 다음을 담는다.
     - `ids`(doi/arxiv/openalex), `title`, `year`
     - `records[]`: 기록마다 `topic`, `stem`, `path`(루트 기준 상대 경로), `label`(derive_label), `level`(handoff.reading_level), `version_read`, `access`, `read_on`, `criteria`(기준 이름과 판단만), `results`(id, quantity, value, unit, condition, verified 여부), locator 수와 `quote`가 있는 locator 수, `reused_from`(재사용 기록이면)

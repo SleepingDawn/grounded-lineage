@@ -13,7 +13,7 @@
 ## Global Constraints
 
 - Test interpreter: `PYTHONUTF8=1 C:/Users/Seyong/.local/share/snu-research-agent/venv/Scripts/python.exe -m unittest tests.<module> -v` (editable install of this checkout). Desktop runs only the new/affected test modules (seconds); the full suite runs on DGX/Odin.
-- `papers index` never modifies anything inside a topic folder; it writes only `<root>/_papers/`, via a temp directory + rename.
+- `papers index` never modifies anything inside a topic folder; it writes only inside `<root>/_papers/`, one file at a time via a same-directory temp file + `os.replace`, `index.json` last; byte-identical files are not rewritten and `readcube_ratings.json` is never read or written by it. (Changed 2026-12-02 after Dropbox rename locks; was: via a temp directory + rename.)
 - `quote` ≤ 200 characters (lint warning above). `quote` never feeds `derive_label`.
 - Read-depth labels stay derived by `evidence.derive_label`; nothing writes a label by hand. Reuse must never raise a label above `reused_from.label` without non-`copied` locators that justify it.
 - `reused_from.topic/stem` always names the original (root) record; intermediates go in `via`.
@@ -28,7 +28,7 @@
 2. A topic folder whose `evidence/` contains an unreadable JSON file must not stop `papers index`; the record appears with `lint_errors` and is excluded from reuse. → test in Task 3.
 3. `papers reuse` from a record that is itself a reuse must copy from the root and fill `via`. → test in Task 4.
 4. A reused record whose source file was later deleted must still lint (warning only) and keep its label via the snapshot. → test in Task 1.
-5. Running `papers index` while an older `_papers/` exists must leave either the old or the new index complete, never a half-written one (temp dir + rename). → test in Task 3.
+5. Running `papers index` while an older `_papers/` exists must leave either the old or the new index complete, never a half-written one (temp dir + rename). → test in Task 3. (Changed 2026-12-02 after Dropbox rename locks: each file, and in particular `index.json`, is either the old or the new version, never half-written; `index.json` is written last, so a failed run keeps the previous one.)
 
 ---
 
@@ -91,7 +91,7 @@
 - Consumes: `handoff.identifiers`, `handoff.different_work`, `handoff.reading_level`, `evidence.derive_label`, `evidence._load`, `evidence.lint_record`, `lineage.workspace` root resolution (`SNU_RESEARCH_ROOT`).
 - Produces:
   - `papers.build_index(root: Path, today: str | None = None) -> dict` (the `index.json` object: `{"built_on", "root", "works": [...], "warnings": [...]}`)
-  - `papers.write_index(root: Path, index: dict) -> Path` (writes `_papers/` atomically, returns its path)
+  - `papers.write_index(root: Path, index: dict) -> Path` (writes `_papers/` atomically, returns its path; changed 2026-12-02 after Dropbox rename locks to `write_index(root, index, stats=None)`, writing in place one file at a time, `stats` gets written/unchanged/removed/warnings)
   - work object: `{"key", "ids": {"doi", "arxiv", "openalex"}, "title", "year", "slug", "records": [...], "usage_rating": int|null, "usage_basis": [...]}`
   - record object: `{"topic", "stem", "path", "label", "level", "version_read", "access", "read_on", "read_on_source", "criteria": [{"criterion", "judgment"}], "results": [{"id", "quantity", "value", "unit", "condition", "verified"}], "locators", "quoted_locators", "lint_errors", "reused": [<record objects of copies>], "adds_reading"}`
   - CLI: `scholarly-access-agent papers index [--root DIR] [--json]`
@@ -104,10 +104,10 @@
   - `test_reused_record_nests_under_root`: B's record has `reused_from: {topic: A, stem: s}` → appears only inside A's record `reused`; a non-copied locator sets `adds_reading: true`.
   - `test_read_on_falls_back_to_mtime`: no `read_on` → `read_on_source == "mtime"`.
   - `test_skips_papers_and_hidden_dirs`: `_papers/` and `.git/` are not scanned as topics.
-  - `test_write_index_is_atomic` (Review Focus 5): patch the Markdown writer to raise midway → previous `_papers/index.json` still loads and is unchanged.
+  - `test_write_index_is_atomic` (Review Focus 5): patch the Markdown writer to raise midway → previous `_papers/index.json` still loads and is unchanged. (Changed 2026-12-02 after Dropbox rename locks: replaced by `test_render_failure_writes_nothing`, `test_non_lock_error_is_not_retried_and_keeps_previous_index_json` and `test_persistent_lock_raises_keeps_previous_index_json_and_leaves_no_tmp`.)
   - `test_markdown_links`: `works/<slug>.md` contains `[[topics/A]]`; `topics/A.md` contains `[[works/<slug>]]` and `A/A.html`; `README.md` exists.
 - [ ] **Step 2: Run** `... -m unittest tests.test_papers -v` → FAIL (module missing).
-- [ ] **Step 3: Implement** `build_index` (topics = root children with `evidence/`, excluding names starting `_` or `.`; union-find over identifiers, with `different_work` vetoing a merge) and `write_index` (render into `<root>/_papers.tmp-<pid>`, then rename the old `_papers` aside, rename the new in, delete the old). Slug: DOI lowercased with non `[a-z0-9._-]` → `-`, else `arxiv-<id>`, else `oa-<W…>`, suffix `-2…` on collision. `usage_rating` stays `null` here (Task 7 fills it).
+- [ ] **Step 3: Implement** `build_index` (topics = root children with `evidence/`, excluding names starting `_` or `.`; union-find over identifiers, with `different_work` vetoing a merge) and `write_index` (render into `<root>/_papers.tmp-<pid>`, then rename the old `_papers` aside, rename the new in, delete the old; superseded 2026-12-02 after Dropbox rename locks by per-file in-place writes, see Global Constraints and spec §5.2). Slug: DOI lowercased with non `[a-z0-9._-]` → `-`, else `arxiv-<id>`, else `oa-<W…>`, suffix `-2…` on collision. `usage_rating` stays `null` here (Task 7 fills it).
 - [ ] **Step 4: Run** → PASS.
 - [ ] **Step 5: Commit** `feat(papers): cross-topic paper index`
 
@@ -182,7 +182,7 @@
   - `papers.plan_ratings(index: dict, current: dict[str, dict], ledger: dict[str, dict]) -> dict` — `current` maps DOI → `{"item_id", "rating"}` (from ReadCube); `ledger` maps item_id → `{"rating", "date"}`; returns `{"set": [{"item_id", "doi", "rating"}], "kept_user": [...], "unchanged": [...], "not_in_readcube": [...]}`.
   - `papers.record_ratings(root: Path, applied: list[dict], today: str) -> None` — merges into `<root>/_papers/readcube_ratings.json`.
   - CLI: `papers ratings-plan --current <json> [--root DIR]`, `papers ratings-record --applied <json> [--root DIR]`.
-  - Note: `write_index` must carry `readcube_ratings.json` across the atomic swap (it is not regenerated).
+  - Note: `write_index` must carry `readcube_ratings.json` across the atomic swap (it is not regenerated). (Superseded 2026-12-02 after Dropbox rename locks: there is no swap; `write_index` never reads, copies or writes the ledger, apart from the one-time legacy cleanup that copies one in from a `_papers.old-*`/`_papers.tmp-*` dir when `_papers/` has none.)
 
 - [ ] **Step 1: Write the failing tests:**
   - `test_usage_rating_levels`: five fixtures, one per rating level, asserting the exact number and that the basis names the condition.
