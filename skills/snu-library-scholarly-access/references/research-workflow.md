@@ -118,4 +118,15 @@ Search question variants and competing results. For trends use current-year/prep
 
 Stop at the requested scope/budget or when two successive query refinements (three under the Deep preset) yield no new relevant evidence. With measured queries (Tier 1c), a query that reaches novelty < 10% at precision ≥ 50% is the stronger stopping signal; a low novelty with low precision means off-topic results, not saturation. Keep plausible unread papers explicitly marked. Never equate inability to access with exclusion for scientific reasons.
 
+**Conflicting results (Default and Deep; not Quick).** Before writing, check the numbers the conclusions rest on against the other records:
+1. From the field checks, name the 3–8 comparisons the summary and section answers rest on, e.g. a model's force MAE on one test split, a property of one material at one temperature.
+2. Run each comparison once: `scholarly-access-agent evidence conflicts <topic> --quantity '<regex>' [--condition '<regex>'] [--unit <unit>] --log`. It lists the matching `results` across records and the pairs whose ranges do not overlap: `disagree`, or `sign` when only the sign differs. meV is compared in eV. `--log` records the check in `data/conflicts.json` for the method section.
+3. Judge every flagged pair (`main`, or the `judge` row) against the field checks, and write the verdict into `data/conflicts.json` (evidence-format.md, "Conflicting results"):
+   - `explained`: the sides differ in condition, method, metric, split or sign convention; name the difference.
+   - `contested`: comparable setups that still disagree. Read both sides in full text before you call it contested.
+   - `extraction_error`: the record holds a wrong value. Fix it from the page, then set `status: resolved`.
+   - `same_source`: one side only quotes the other.
+4. `evidence lint` checks the file. `evidence conflicts <topic> --table` prints the 쟁점 table for the report (report-pdf.md).
+5. The method section says which comparisons were checked and how many pairs got each verdict.
+
 Synthesize by supported theme, limitations and conflicting evidence. Link original sources and identify preprints. For comparisons hold question, cutoff date and candidate budget fixed; distinguish coverage, body support, corrections and runtime. A single comparison is not a general accuracy benchmark.

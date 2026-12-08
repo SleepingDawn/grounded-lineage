@@ -3,6 +3,7 @@
   scholarly-access-agent evidence lint <topic folder or evidence folder> [--json]
   scholarly-access-agent evidence labels <topic folder> [--markdown | --json]
   scholarly-access-agent evidence verify <topic folder> [--record key] [--write] [--json]
+  scholarly-access-agent evidence conflicts <topic folder> (--quantity RE [--condition RE] [--unit U] [--log] | --table)
 
 How much of a paper was read is stated by the record (`access`, `read_via`, each
 locator's `read_mode`), never by hand in the report. `lint` checks that these fields
@@ -499,6 +500,8 @@ def lint_folder(path: str | Path) -> dict[str, Any]:
                 findings.extend(found)
                 if row:
                     novelty_rows.append(row)
+    from .conflicts import lint_conflicts
+    findings.extend(lint_conflicts(topic))
     counts = {level: sum(1 for f in findings if f["level"] == level) for level in ("error", "warning", "info")}
     return {
         "ok": counts["error"] == 0 and evidence is not None,
@@ -718,6 +721,18 @@ def main(argv=None) -> int:
     cov.add_argument("--json", action="store_true", help="print JSON")
     handoff = sub.add_parser("handoff", help="Validate a review and list reusable evidence for the next skill (JSON).")
     handoff.add_argument("path", help="topic folder")
+    con = sub.add_parser("conflicts", help="Results that disagree between records for one named comparison "
+                                           "(offline), or the 쟁점 table from data/conflicts.json.")
+    con.add_argument("path", help="topic folder")
+    what = con.add_mutually_exclusive_group(required=True)
+    what.add_argument("--quantity", help="regex on results' quantity (case-insensitive)")
+    what.add_argument("--table", action="store_true", help="print the Markdown 쟁점 table from data/conflicts.json")
+    con.add_argument("--condition", help="regex on results' condition (case-insensitive)")
+    con.add_argument("--unit", help="only this unit (Å and A are the same)")
+    con.add_argument("--tol", type=float, default=0.1,
+                     help="relative gap below which non-overlapping values still agree (default 0.1)")
+    con.add_argument("--log", action="store_true", help="append this check to data/conflicts.json")
+    con.add_argument("--json", action="store_true", help="print JSON")
     a = ap.parse_args(argv)
 
     if not Path(a.path).expanduser().is_dir():
@@ -729,6 +744,20 @@ def main(argv=None) -> int:
         result = review_handoff(Path(a.path).expanduser())
         print(json.dumps(result, ensure_ascii=False, indent=2))
         return 0 if result["ok"] else 1
+    if a.command == "conflicts":
+        from . import conflicts
+        try:
+            if a.table:
+                print(conflicts.conflict_table(Path(a.path).expanduser()), end="")
+                return 0
+            result = conflicts.find_conflicts(a.path, a.quantity, a.condition, a.unit, a.tol)
+            if a.log:
+                result["logged_to"] = str(conflicts.log_check(a.path, result))
+        except (re.error, ValueError) as exc:
+            print(f"conflicts: {exc}", file=sys.stderr)
+            return 2
+        print(json.dumps(result, ensure_ascii=False, indent=1) if a.json else conflicts.text(result))
+        return 0
     if a.command == "coverage":
         from .coverage import coverage, text
         res = coverage(Path(a.path).expanduser(), a.era_focus)

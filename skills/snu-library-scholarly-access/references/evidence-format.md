@@ -36,6 +36,23 @@ The same shape holds in any engineering field, e.g. `{"id": "fl300", "quantity":
 
 PDF page means one-based file page, not printed journal pagination. For HTML full text cite the section name returned by `read_url` (and arXiv version). Mark `read_via: web_summary` when only a model-written page summary was seen; it is a locator, not body evidence. Record source version and exact file used. Cite only evidence actually read. Prefer concise paraphrases over long excerpts. A fulltext record may still have unknown criteria. Retrieval/term matches alone never set a criterion to met. Evidence in a preprint cannot be attributed to an unread publisher version.
 
+**Conflicting results.** Verdicts on disagreeing results live in `<topic>/data/conflicts.json`. Its `checks` list is written by `evidence conflicts --log`; you write `conflicts`, one entry per judged pair or group:
+
+```json
+{"checks": [{"quantity": "force MAE", "condition": "MPtrj", "unit": null, "tol": 0.1, "rows": 9, "pairs": 2, "run_on": "2026-12-08"}],
+ "conflicts": [{"id": "k1", "claim": "force MAE of model M on the MPtrj test split", "verdict": "contested", "status": "open",
+                "metric_note": "same split and model; the second paper re-evaluated with a newer checkpoint",
+                "sides": [{"key": "kim2025", "rids": ["fmae"], "says": "30 meV/Å"},
+                          {"key": "lee2026", "rids": ["fmae_re"], "says": "52 meV/Å"}]}]}
+```
+
+- `verdict`: `contested`, `explained`, `extraction_error` or `same_source`.
+- `status`: `open`, `partly` or `resolved`.
+- `metric_note`: what differs between the sides, or why they are comparable. It is required for `explained` and `same_source`.
+- `sides`: at least two. Each side names an evidence key, the `results` ids it rests on, and what that side says.
+
+`evidence lint` rejects unknown keys or result ids, and warns when a `contested` side is not read in full text (본문 확인) or an `extraction_error` is still open.
+
 **Anchors, dates and reuse.** `quote` (optional, on a locator or a `results` entry): the passage as printed, verbatim, at most 200 characters; write it for every `pages`/`sections`/`figure` locator and result. `evidence verify` looks for it on the PDF page; it never affects the label. `read_on` (`YYYY-MM-DD`): the day the paper was read; write it in every new record. A record made by `papers reuse` carries `reused_from` {topic, stem, read_on, copied_on, source_sha256, label, via} (the original record, never a copy of a copy), `inherited: true` on each copied criterion (the earlier topic's judgment) and `copied: true` on each copied locator. `evidence lint` checks all of it.
 
 **Reusing a record (`papers reuse`).**

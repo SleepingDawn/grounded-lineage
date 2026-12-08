@@ -15,7 +15,7 @@ Structure:
 **Topic reports** (a subject, policy or phenomenon rather than a method's genealogy): the body follows the reader's questions, not a taxonomy of the literature.
 - One `##` section per question, 3–5 questions, in the order the summary answers them; the questions are the same as the topic-mode lanes of a research flow map when there is one (research-lineage).
 - Each section opens with its one-line answer (with the key number), then an evidence table: 연구 | 장소·대상 | 설계 | 결과 (수치·단위) | 근거 상태. Rows ordered by design strength or year, so effect sizes can be compared at a glance.
-- Disagreements go in the section where they bear on the answer, with both sides cited.
+- Disagreements go in the section where they bear on the answer, with both sides cited. When `data/conflicts.json` holds verdicts (research-workflow.md, "Conflicting results"), add a `## 상충 근거` section before the method section. Paste the output of `scholarly-access-agent evidence conflicts <topic> --table` there unchanged: contested rows first, then explained and same-source rows with what differs.
 - The full per-paper list goes last, as an appendix grouped by question.
 - Preliminary items (conference abstracts, preprints, abstract-only, per research-workflow.md "Source quality") sit below the peer-reviewed rows of a table, labelled 예비 근거, or in a separate "최신·예비 근거" block; the one-line answer never rests on them alone.
 - A grouping of the literature that you made up yourself may appear only as a labelled framing ("이 보고서의 정리 방식"), at most three groups, and never as the section structure.

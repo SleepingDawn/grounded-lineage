@@ -277,8 +277,8 @@ def build_parser() -> argparse.ArgumentParser:
     )
     subcommands.add_parser(
         "evidence",
-        help="Lint evidence/novelty records, derive read-depth labels, re-check results on the PDF page "
-             "(lint, labels, verify).",
+        help="Lint evidence/novelty records, derive read-depth labels, re-check results on the PDF page, "
+             "find disagreeing results (lint, labels, verify, coverage, conflicts, handoff).",
         add_help=False,
     )
     subcommands.add_parser(
