@@ -1,5 +1,5 @@
 # Research workflow
-For a quick search, agree with the request's scope and use a small shortlist. For trends, distinguish established directions from recent individual claims. For systematic reviews, record database coverage, full queries, date, counts and exclusion reasons; ranked web search alone is not exhaustive.
+For a reading list or a question about what one named paper says, use the Quick preset (Quick searches, below). For trends, distinguish established directions from recent individual claims. For systematic reviews, record database coverage, full queries, date, counts and exclusion reasons; ranked web search alone is not exhaustive.
 
 Log each query, source, date, and candidate DOI/arXiv ID/URL. Normalize DOI case and resolver prefixes. Merge exact identifiers; title similarity alone needs author/year verification. Keep preprint versions and publication versions linked but separate; do not silently transfer page or section evidence between versions.
 
@@ -28,7 +28,7 @@ State the budget at the start (which preset, with its numbers) and report what w
 | 3 PDF | paywalled, page citation, broken HTML | `download_pdf` → `read_pdf` | ≤ 10 papers | ≤ 30 papers | ~2–6k tokens each |
 | 4 Figures | figure decides the claim | `image_url` / page image | ≤ 5 figures | ≤ 15 figures | ~1–2k tokens each |
 
-**Choosing the preset.** Use **Deep** when the user asks for maximum or exhaustive effort in any wording ("최대로", "철저히", "깊게", "빠짐없이", "max effort", "thorough", "exhaustive"); otherwise **Default**. Numbers the user gives override either preset, tier by tier. Under Deep:
+**Choosing the preset.** Use **Quick** when the request is a reading list or one claim, as defined in Quick searches below. Use **Deep** when the user asks for maximum or exhaustive effort in any wording ("최대로", "철저히", "깊게", "빠짐없이", "max effort", "thorough", "exhaustive"). Everything else, including any request for synthesis, comparison, status or trends, is **Default**. Numbers the user gives override any preset, tier by tier. Under Deep:
 - Tier 2–3 reading always goes to sub-agents (below), whatever the count.
 - Before recording a paper as `초록만 확인` or `미확인` after `blocked`, `login_required`, `no_pdf_found` or `unsupported_domain`, try every open-copy route in publisher-routes.md (PMC/Europe PMC, HAL, repository, arXiv/preprint).
 - Stop on three, not two, successive query refinements without new relevant evidence (Searching and stopping).
@@ -50,6 +50,49 @@ State in the method section what was measured: queries tested, precision, recall
 Deep reads more of what is accessible; it never widens access. Bot checks, `login_required` and publisher AI-use restrictions (access-and-auth.md) apply unchanged.
 
 Keep `max_chars` small (4–8k) for term searches and raise it only for the sections you must read whole. Prefer one `sections` call over repeated term calls once you know where the evidence is.
+
+## Quick searches
+Quick has two kinds. Decide which before the first search.
+
+| Kind | The request | Screen | Read in full text | PDF | Figures |
+| --- | --- | --- | --- | --- | --- |
+| **Reading list** | papers to read or what exists: "논문 몇 개 찾아줘", "뭐 읽으면 돼", "find papers on X", "what should I read" | 20–30 candidates, rank 5–15 | 0 | 0 | 0 |
+| **One claim** | what a named paper (or two or three) says or whether it reports something: "이 논문에 X 나와?", "cutoff가 몇이야?", "does paper P report Q?" | ≤ 10 | 1–3 papers, only the sections that answer | ≤ 3 | ≤ 2 |
+
+Quick runs no citation expansion, measured search, `evidence coverage`, `cost estimate` or sub-agents. It still runs `papers lookup` on the candidates and reuses earlier records (Earlier readings). In a one-claim check, version priority and the access rules apply unchanged.
+
+**Search rounds.** Before the first search, rate retrieval difficulty from 1 to 10 and write it in the search log. 1 is a paper named by title. 10 is a concept whose name differs between communities. After the initial round, the difficulty caps the follow-up rounds:
+
+| Difficulty | Follow-up rounds |
+| --- | --- |
+| 1–3 | 0 |
+| 4–7 | 1 |
+| 8–10 | 2 |
+
+The cap is a ceiling, not a target: stop once the list or the answer is solid. Each follow-up round targets one concrete missing thing: an acronym, method, material system, benchmark, venue or title phrase. Several queries for that one gap count as one round. Rewording an earlier query is not a round. The date window and inclusion criteria stay fixed across all rounds.
+
+**Query wording.** Build keyword queries from terms in the user's request or in earlier results. Search an acronym as written, and add its expansion only after a result shows that expansion. When a query mixes an acronym with other words, run one more query in the same round made only of the acronym and method names (`SevenNet MPtrj` beside `SevenNet MPtrj cutoff radius training set`). Rank or cite only papers that a search or `resolve` returned in this run, never one recalled from memory.
+
+**Reading-list reply.** Answer in chat with a ranked list of 5–15 papers. Each entry gives:
+1. rank, first author and year, and title;
+2. venue, or "preprint" with its journal DOI when one exists;
+3. a DOI or arXiv link;
+4. one line, taken from the title or abstract, on why it is on the list;
+5. the label **초록만 확인**.
+
+Close with one line giving the difficulty, the rounds used, and the fact that no paper was read in full text. A reading list makes no topic folder, no HTML report and no ReadCube entries: its papers were screened, not used. Offer in one line to check the top papers as one-claim reads, or to run a Default review.
+
+**One-claim reply.** Answer in chat. Put the answer first: yes or no, or the value with its unit. Then, for each passage the answer rests on, give:
+- the citation (author–year [n], section or page);
+- the version read;
+- the access label;
+- the level tag.
+
+"Not reported" needs the sections that would hold the answer read, in the main text and the SI. A term search with no hits is not enough. When those sections were not read, the answer is **미확인**, with what was searched.
+
+Record each paper read in the shared topic folder `Quick-checks` under the research root. Create it with `scholarly-access-agent lineage init Quick-checks --no-lineage` (safe to rerun) and give it a row in `<root>/README.md` the first time. Write one evidence record per paper and run `evidence lint`, so later reviews find the reading through the paper index. File the paper in the ReadCube list `snu-research-agent/Quick-checks` with its note. Make no HTML unless the user asks.
+
+**Leaving Quick.** If the user follows up with synthesis or comparison, or the capped rounds left the list thin, say so and offer a Default review. That review reuses the Quick search log and records.
 
 ## Delegating reading to sub-agents
 When the Tier 2–3 list exceeds about 15 papers, split it into batches of 4–6 papers per sub-agent. Dispatch only after citation expansion (Tier 1b) and the measured search (Tier 1c) are finished: a paper they surface after the batches are out costs one more serial batch. Before dispatching, run the session preflight (`doctor` with `probe_url`, publisher-routes.md) so subscription papers do not end at the abstract, and `scholarly-access-agent resolve <DOI>` for each paper so the brief carries its route instead of a locator agent finding it.
