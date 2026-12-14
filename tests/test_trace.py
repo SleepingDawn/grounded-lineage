@@ -287,6 +287,23 @@ class VerifyTests(unittest.TestCase):
             status = {r["id"]: r["status"] for r in verify_folder(root)["checks"] if r["kind"] == "result"}
             self.assertEqual(status, {"n_dft": "ok", "n_both": "ok", "prefix": "missing"})
 
+    def test_verify_survives_irreps_strings_that_look_like_huge_powers(self):
+        # e3nn irreps such as "672x2e+768x3o" read as 2e+768, past the float range.
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / "evidence").mkdir()
+            (root / "pdfs").mkdir()
+            make_pdf(root / "pdfs" / "tp.pdf",
+                     ["Table 5. Output 192x0o+672x2o+672x2e+768x3o. FlashTP supports up to 28K atoms, 4.2x faster."])
+            record = rec(source_file="pdfs/tp.pdf")
+            record["results"] = [
+                {"id": "speedup", "quantity": "speed-up", "value": 4.2, "unit": "x", "pdf_page": 1},
+                {"id": "channels", "quantity": "channels", "value": 768, "unit": "", "pdf_page": 1},
+            ]
+            (root / "evidence" / "lee2025.json").write_text(json.dumps(record), encoding="utf-8")
+            status = {r["id"]: r["status"] for r in verify_folder(root)["checks"] if r["kind"] == "result"}
+            self.assertEqual(status, {"speedup": "ok", "channels": "ok"})
+
     def test_lint_warns_on_missing_source_file(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
@@ -317,6 +334,18 @@ class SignAndPowerTests(unittest.TestCase):
             self.assertEqual(len(vals), 1, (text, vals))
             self.assertAlmostEqual(vals[0], expected, places=12, msg=text)
         self.assertEqual([v for _, v in number_tokens("2 x 10 nm")], [2.0, 10.0])
+
+    def test_powers_beyond_float_range_are_not_powers(self):
+        # "672x2e+768x3o" (an e3nn irreps string) must not be read as 2 × 10^768.
+        import math
+        from scholarly_access_agent.trace import number_tokens
+        self.assertEqual([v for _, v in number_tokens("672x2e+768x3o", strict=False)], [672.0, 2.0, 768.0, 3.0])
+        for text in ("672x2e+768x3o", "1e-400", "3x10^999", "2 × 10^-999", "10^999"):
+            for strict in (True, False):
+                vals = [v for _, v in number_tokens(text, strict=strict)]
+                self.assertTrue(vals and all(math.isfinite(v) and v != 0 for v in vals), (text, strict, vals))
+        self.assertAlmostEqual(number_tokens("5.64×10−6")[0][1], 5.64e-6, places=12)
+        self.assertAlmostEqual(number_tokens("1e-300")[0][1], 1e-300, delta=1e-310)
 
     def test_values_match_respects_sign_and_tolerance(self):
         from scholarly_access_agent.trace import values_match

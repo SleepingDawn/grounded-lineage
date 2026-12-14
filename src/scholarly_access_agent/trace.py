@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import re
 import sys
 from pathlib import Path
@@ -328,6 +329,17 @@ def _exponent(text: str | None) -> int | None:
         return None
 
 
+def _scaled(value: float, exp: int) -> float | None:
+    """value × 10^exp, or None when that leaves the float range (overflow, or underflow to 0)."""
+    try:
+        out = value * 10.0 ** exp
+    except OverflowError:
+        return None
+    if not math.isfinite(out) or (out == 0 and value != 0):
+        return None
+    return out
+
+
 def number_tokens(text: str, strict: bool = True) -> list[tuple[str, float]]:
     """(as written, value) for each number, keeping its sign and any power of ten.
 
@@ -349,15 +361,23 @@ def number_tokens(text: str, strict: bool = True) -> list[tuple[str, float]]:
         except ValueError:
             continue
         exp = _exponent(match.group("e1") or match.group("e2") or match.group("e3") or match.group("e4"))
-        if exp is None and mant == "10" and not frac:
+        if exp is not None:
+            scaled = _scaled(value, exp)
+            if scaled is None:
+                # Past the float range, so not a power of ten: "672x2e+768x3o" is an e3nn irreps
+                # string, not 2 × 10^768. Keep the mantissa and read on from its end.
+                pos = match.end("frac") if frac else match.end("mant")
+                raw = text[match.start():pos].strip()
+            else:
+                value = scaled
+        elif mant == "10" and not frac:
             power = _BARE_POWER.match(text, match.end())
             if power:
                 exp = _exponent(power.group("p1") or power.group("p2"))
-                if exp is not None:
-                    value, raw = 1.0, raw + power.group(0).strip()
+                scaled = _scaled(1.0, exp) if exp is not None else None
+                if scaled is not None:
+                    value, raw = scaled, raw + power.group(0).strip()
                     pos = power.end()
-        if exp is not None:
-            value *= 10.0 ** exp
         if match.group("sign") and match.group("sign") != "+":
             value = -value
         out.append((raw, value))
